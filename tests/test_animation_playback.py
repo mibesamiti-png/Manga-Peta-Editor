@@ -491,6 +491,10 @@ class AnimationPlaybackTests(unittest.TestCase):
 
     def test_export_failure_cancel_budget_and_missing_encoder_preserve_destination(self):
         item = self.editor.add_image(str(self.gif))
+        original = self.gif.read_bytes()
+        with self.assertRaisesRegex(ValueError, "画像素材"):
+            self.editor.export_animation_file(self.gif, "gif", 200, 10, 50)
+        self.assertEqual(self.gif.read_bytes(), original)
         target = self.root / "protected.gif"
         target.write_bytes(b"original destination")
         with self.assertRaises(InterruptedError):
