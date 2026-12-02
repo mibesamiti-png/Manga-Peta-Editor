@@ -415,5 +415,134 @@ class AnimationPlaybackTests(unittest.TestCase):
         self.assertFalse(self.editor.animation_timer.isActive())
 
 
+    def test_export_schedule_exact_duration_and_gif_time_units(self):
+        schedule = app.animation_export_schedule(250, 10)
+        self.assertEqual(schedule, [(0, 100), (100, 100), (200, 50)])
+        gif = app.animation_export_schedule(1000, 24, gif=True)
+        self.assertEqual(len(gif), 24)
+        self.assertEqual(sum(delay for _, delay in gif), 1000)
+        self.assertTrue(all(t % 10 == delay % 10 == 0 for t, delay in gif))
+        with self.assertRaises(ValueError):
+            app.animation_export_schedule(600000, 60)
+
+    def test_export_animated_formats_and_static_output_compatibility(self):
+        item = self.editor.add_image(str(self.gif), QPointF(100, 100))
+        self.editor.record_history()
+        self.editor._mark_saved_content()
+        before = json.loads(json.dumps(self.editor.project_data()))
+        history = self.editor.pages[0]["history_index"]
+        for kind, expected_format in (("gif", "GIF"), ("apng", "PNG"), ("webp", "WEBP")):
+            with self.subTest(kind=kind):
+                self.editor.seek_animation(150)
+                self.assert_blue(item.pixmap())
+                target = self.root / ("result." + kind)
+                self.assertEqual(self.editor.export_animation_file(target, kind, 200, 10, 50), 2)
+                with Image.open(target) as movie:
+                    self.assertEqual(movie.format, expected_format)
+                    self.assertEqual(movie.size, (210, 250))
+                    self.assertEqual(movie.n_frames, 2)
+                    movie.seek(0)
+                    first = movie.convert("RGB").getpixel((56, 56))
+                    movie.seek(1)
+                    second = movie.convert("RGB").getpixel((56, 56))
+                    self.assertGreater(first[0], 200)
+                    self.assertLess(first[2], 60)
+                    self.assertGreater(second[2], 200)
+                    self.assertLess(second[0], 60)
+                self.assert_red(item.pixmap())
+                self.assertEqual(self.editor._animation_pixels, 0)
+                self.assertEqual(self.editor.animation_slider.value(), 0)
+                self.assertFalse(self.editor.animation_timer.isActive())
+                self.assertEqual(self.editor.project_data(), before)
+                self.assertEqual(self.editor.pages[0]["history_index"], history)
+                self.assertFalse(self.editor._has_unsaved_changes())
+                self.assertTrue(item.isSelected())
+
+    def test_export_png_sequence_manifest_and_effect_composition(self):
+        import zipfile
+        import io
+        white = self.root / "white.png"
+        Image.new("RGBA", (32, 32), "white").save(white)
+        panel = app.PanelItem(QRectF(0, 0, 180, 180), str(white),
+                              custom_points=[[0, 0], [180, 0], [180, 180],
+                                             [90, 90], [0, 180]])
+        panel.setPos(60, 80)
+        self.editor.current_scene().addItem(panel)
+        self.assertTrue(panel.add_panel_overlay(str(self.make_overlay())))
+        self.editor.record_history()
+        target = self.root / "sequence.zip"
+        self.assertEqual(self.editor.export_animation_file(target, "zip", 250, 10, 100), 3)
+        with zipfile.ZipFile(target) as archive:
+            meta = json.loads(archive.read("manifest.json"))
+            self.assertEqual(meta["duration_ms"], 250)
+            self.assertEqual((meta["width"], meta["height"]), (420, 500))
+            self.assertEqual([f["time_ms"] for f in meta["frames"]], [0, 100, 200])
+            self.assertEqual([f["duration_ms"] for f in meta["frames"]], [100, 100, 50])
+            colors = []
+            for f in meta["frames"]:
+                with Image.open(io.BytesIO(archive.read(f["file"]))) as frame:
+                    self.assertEqual(frame.size, (420, 500))
+                    pixels = frame.convert("RGB")
+                    self.assertEqual(pixels.getpixel((150, 240)), (255, 255, 255))
+                    colors.append(pixels.getpixel((100, 110)))
+            self.assertGreater(colors[0][0], colors[0][2] + 70)
+            self.assertGreater(colors[1][2], colors[1][0] + 70)
+            self.assertEqual(colors[0], colors[2])
+
+    def test_export_failure_cancel_budget_and_missing_encoder_preserve_destination(self):
+        item = self.editor.add_image(str(self.gif))
+        original = self.gif.read_bytes()
+        with self.assertRaisesRegex(ValueError, "画像素材"):
+            self.editor.export_animation_file(self.gif, "gif", 200, 10, 50)
+        self.assertEqual(self.gif.read_bytes(), original)
+        target = self.root / "protected.gif"
+        target.write_bytes(b"original destination")
+        with self.assertRaises(InterruptedError):
+            self.editor.export_animation_file(target, "gif", 300, 10, 50,
+                                              lambda index, total: index < 1)
+        self.assertEqual(target.read_bytes(), b"original destination")
+        self.assert_red(item.pixmap())
+        self.assertEqual(self.editor._animation_pixels, 0)
+        with patch.object(app, "EXPORT_ANIMATION_PIXELS", 1):
+            with self.assertRaises(ValueError):
+                self.editor.export_animation_file(target, "gif", 200, 10, 50)
+        self.assertEqual(target.read_bytes(), b"original destination")
+        with patch.object(app.shutil, "which", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "FFmpeg"):
+                self.editor.export_animation_file(target, "mp4", 200, 10, 50)
+        self.assertEqual(target.read_bytes(), b"original destination")
+        with patch.object(app, "ANIMATION_PIXEL_BUDGET", 1):
+            with self.assertRaisesRegex(ValueError, "素材"):
+                self.editor.export_animation_file(target, "gif", 200, 10, 50)
+        self.assertEqual(target.read_bytes(), b"original destination")
+        self.assertEqual(list(self.root.glob(".mpe_export_*")), [])
+
+    def test_export_real_mp4_when_ffmpeg_is_available(self):
+        import shutil
+        import subprocess
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            if os.environ.get("MPE_REQUIRE_FFMPEG") == "1":
+                self.fail("CI must provision FFmpeg for real MP4 acceptance")
+            self.skipTest("FFmpeg not installed on this runner")
+        self.editor.add_image(str(self.gif), QPointF(100, 100))
+        target = self.root / "result.mp4"
+        self.assertEqual(self.editor.export_animation_file(target, "mp4", 200, 10, 50), 2)
+        decoded = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error",
+                                  "-i", str(target), "-f", "rawvideo",
+                                  "-pix_fmt", "rgb24", "-"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 timeout=30, check=True)
+        size = 210 * 250 * 3
+        self.assertEqual(len(decoded.stdout), size * 2)
+        offset = (56 * 210 + 56) * 3
+        first = decoded.stdout[offset:offset+3]
+        second = decoded.stdout[size+offset:size+offset+3]
+        self.assertGreater(first[0], 180)
+        self.assertLess(first[2], 80)
+        self.assertGreater(second[2], 180)
+        self.assertLess(second[0], 80)
+
+
 if __name__ == "__main__":
     unittest.main()

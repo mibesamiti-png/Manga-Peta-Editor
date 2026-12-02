@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QMainWindow, QMessageBox, QPushButton, QSpinBox,
     QToolBar, QVBoxLayout, QWidget, QFontComboBox, QStackedWidget, QColorDialog, QListWidgetItem,
     QDialog, QScrollArea, QGroupBox, QMenu, QDialogButtonBox, QStyleOptionGraphicsItem, QPlainTextEdit,
-    QTabWidget, QTabBar, QToolButton, QSplitter, QSlider
+    QTabWidget, QTabBar, QToolButton, QSplitter, QSlider, QProgressDialog
 )
 
 # Keep these geometry helpers inline. The existing .py drag/drop updater
@@ -259,6 +259,9 @@ IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".apng"}
 ANIMATION_EXTS = {".gif", ".png", ".apng", ".webp"}
 ANIMATION_PIXEL_BUDGET = 16_000_000
 ANIMATION_FRAME_LIMIT = 300
+EXPORT_ANIMATION_FRAME_LIMIT = 3600
+EXPORT_ANIMATION_PIXELS = 64_000_000
+EXPORT_STREAM_PIXELS = 256_000_000
 
 APP_DIR = Path(__file__).resolve().parent
 EFFECT_DIR = APP_DIR / "Effect"
@@ -450,6 +453,21 @@ def decode_animation(path, pixel_budget=ANIMATION_PIXEL_BUDGET):
             # Zero/absent delays are not useful for timed playback.
             durations.append(max(10, int(duration or 100)))
         return AnimationClip(frames, durations)
+
+
+def animation_export_schedule(duration_ms, fps, gif=False):
+    """Deterministic sample times and durations; GIF uses 10 ms time units."""
+    duration_ms, fps = int(duration_ms), int(fps)
+    if not 100 <= duration_ms <= 600_000 or not 1 <= fps <= 60:
+        raise ValueError("出力時間またはFPSが範囲外です")
+    count = (duration_ms * fps + 999) // 1000
+    if count > EXPORT_ANIMATION_FRAME_LIMIT:
+        raise ValueError("出力フレーム数が上限を超えています")
+    edges = [min(duration_ms, (i * 1000 + fps // 2) // fps) for i in range(count + 1)]
+    edges[-1] = duration_ms
+    if gif:
+        edges = [((edge + 5) // 10) * 10 for edge in edges]
+    return [(a, b - a) for a, b in zip(edges, edges[1:]) if b > a]
 
 
 def mosaic_region(pil, box, cell=18):
@@ -4462,6 +4480,9 @@ class MangaEditor(QMainWindow):
         if key not in self._animation_clips:
             # Limit metadata/error cache as well as decoded pixels.
             if len(self._animation_clips) >= 512:
+                message = "アニメーション素材のキャッシュ件数上限を超えています"
+                if message not in self._animation_errors:
+                    self._animation_errors.append(message)
                 return None
             try:
                 clip = decode_animation(key, ANIMATION_PIXEL_BUDGET - self._animation_pixels)
@@ -5152,6 +5173,7 @@ class MangaEditor(QMainWindow):
         add_menu_action(output_menu, "現在ページPNG", self.export_current_png)
         add_menu_action(output_menu, "縦長PNG", self.export_long_png)
         add_menu_action(output_menu, "全ページZIP", self.export_all_zip)
+        add_menu_action(output_menu, "現在ページ アニメーション出力…", self.export_animation_dialog)
         output_menu.addSeparator()
         add_menu_action(output_menu, "完成プレビュー", self.open_page_preview, "F5")
         output_button.setMenu(output_menu)
@@ -10033,27 +10055,31 @@ class MangaEditor(QMainWindow):
             if index != self.current_page_index:
                 self._rebuild_page_scene_from_items(index)
 
-    def render_scene_to_image(self, scene):
+    def render_scene_to_image(self, scene, output_size=None):
         selected = list(scene.selectedItems())
         previous_block = scene.blockSignals(True)
         try:
             scene.clearSelection()
-            image = QImage(self.canvas_w, self.canvas_h, QImage.Format_ARGB32)
+            width, height = output_size or (self.canvas_w, self.canvas_h)
+            image = QImage(width, height, QImage.Format_ARGB32)
+            if image.isNull():
+                raise MemoryError("出力画像のメモリを確保できません")
             image.fill(QColor("white"))
             painter = QPainter(image)
             painter.setRenderHint(QPainter.Antialiasing)
             painter.setRenderHint(QPainter.SmoothPixmapTransform)
             scene.render(
                 painter,
+                QRectF(0, 0, width, height),
                 QRectF(0, 0, self.canvas_w, self.canvas_h),
-                QRectF(0, 0, self.canvas_w, self.canvas_h),
+                Qt.IgnoreAspectRatio,
             )
             painter.end()
+            return image
+        finally:
             for item in selected:
                 if item.scene() == scene:
                     item.setSelected(True)
-            return image
-        finally:
             scene.blockSignals(previous_block)
 
     @staticmethod
@@ -10086,6 +10112,191 @@ class MangaEditor(QMainWindow):
             page.get("name", ""), f"page_{page_number:03d}"
         )
         return f"{title}_{page_number:03d}_{page_name}.png"
+
+    def export_animation_file(self, target, kind, duration_ms, fps=10, scale=50, progress=None):
+        """Export one page atomically; frame sampling never records edit history.
+
+        GIF/APNG/WebP encode in memory with a hard pixel budget. ZIP and MP4
+        write frames incrementally to bound RAM. MP4 uses optional local FFmpeg.
+        A progress callback returning False cancels without replacing target.
+        """
+        kind = str(kind).lower()
+        if kind not in {"gif", "apng", "webp", "zip", "mp4"}:
+            raise ValueError("未対応のアニメーション出力形式です")
+        target = Path(target)
+        scene = self.current_scene()
+        if scene is None:
+            raise ValueError("出力ページがありません")
+        if not 10 <= int(scale) <= 100:
+            raise ValueError("出力倍率は10〜100%です")
+        width = max(1, round(self.canvas_w * int(scale) / 100))
+        height = max(1, round(self.canvas_h * int(scale) / 100))
+        schedule = animation_export_schedule(duration_ms, fps, kind == "gif")
+        budget = EXPORT_STREAM_PIXELS if kind in {"zip", "mp4"} else EXPORT_ANIMATION_PIXELS
+        if width * height * len(schedule) > budget:
+            raise ValueError("出力容量上限を超えています。秒数・FPS・出力倍率を下げてください。")
+        ffmpeg = shutil.which("ffmpeg") if kind == "mp4" else None
+        if kind == "mp4" and not ffmpeg:
+            raise RuntimeError("MP4出力にはFFmpegが必要です。PATHにffmpegを設定してください。")
+        if not target.parent.is_dir():
+            raise ValueError("出力先フォルダが存在しません")
+        destination = target.resolve()
+        for page in self.pages:
+            for item in page["scene"].items():
+                if isinstance(item, ImageItem):
+                    source = item.source_path
+                    overlays = [e for e in item.effects if e.get("type") == "overlay"]
+                elif isinstance(item, PanelItem):
+                    source = item.image_path
+                    overlays = item.panel_overlays
+                else:
+                    continue
+                if source and Path(source).resolve() == destination:
+                    raise ValueError("編集中の画像素材と同じファイルへは出力できません")
+                if any(e.get("path") and resolve_effect_path(e["path"]).resolve() == destination
+                       for e in overlays):
+                    raise ValueError("編集中のEffect素材と同じファイルへは出力できません")
+        self.stop_animation()
+        # Preserve the old destination until every frame and encoding succeed.
+        try:
+            with tempfile.TemporaryDirectory(prefix=".mpe_export_", dir=str(target.parent)) as directory:
+                root = Path(directory)
+                pending = root / ("result." + kind)
+                frames = []
+                timings = []
+                archive = zipfile.ZipFile(pending, "w", compression=zipfile.ZIP_STORED) if kind == "zip" else None
+                try:
+                    for index, (sample_ms, delay_ms) in enumerate(schedule):
+                        if progress is not None and progress(index, len(schedule)) is False:
+                            raise InterruptedError("アニメーション出力を中止しました")
+                        self.set_animation_time(sample_ms)
+                        if self._animation_errors:
+                            raise ValueError("素材を完全に再生できません: " + self._animation_errors[0])
+                        rendered = self.render_scene_to_image(scene, (width, height))
+                        if kind in {"zip", "mp4"}:
+                            name = f"frame_{index:05d}.png"
+                            if kind == "zip":
+                                data = QByteArray()
+                                buffer = QBuffer(data)
+                                buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+                                if not rendered.save(buffer, "PNG"):
+                                    raise OSError("PNGフレームの書込に失敗しました")
+                                buffer.close()
+                                archive.writestr(name, bytes(data))
+                                timings.append({"file": name, "time_ms": sample_ms, "duration_ms": delay_ms})
+                            elif not rendered.save(str(root / name), "PNG"):
+                                raise OSError("MP4用PNGフレームの書込に失敗しました")
+                        else:
+                            rgba = rendered.convertToFormat(QImage.Format_RGBA8888)
+                            frames.append(Image.frombytes("RGBA", (width, height), bytes(rgba.bits())))
+                            timings.append(delay_ms)
+                    if archive is not None:
+                        archive.writestr("manifest.json", json.dumps({
+                            "fps": int(fps), "duration_ms": int(duration_ms),
+                            "width": width, "height": height, "frames": timings,
+                        }, ensure_ascii=False, indent=2))
+                finally:
+                    if archive is not None:
+                        archive.close()
+                if progress is not None and progress(len(schedule), len(schedule)) is False:
+                    raise InterruptedError("アニメーション出力を中止しました")
+                if kind in {"gif", "apng", "webp"}:
+                    formats = {"gif": "GIF", "apng": "PNG", "webp": "WEBP"}
+                    options = {"save_all": True, "append_images": frames[1:],
+                               "duration": timings, "loop": 0}
+                    if kind == "gif":
+                        options["disposal"] = 2
+                    elif kind == "webp":
+                        options["lossless"] = True
+                    frames[0].save(pending, format=formats[kind], **options)
+                elif kind == "mp4":
+                    # H.264 yuv420p needs even dimensions; pad at most 1px.
+                    command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
+                               "-framerate", str(int(fps)), "-start_number", "0",
+                               "-i", str(root / "frame_%05d.png"), "-an",
+                               "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2:color=white",
+                               "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                               "-movflags", "+faststart", str(pending)]
+                    kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+                    encoded = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                             timeout=120, **kwargs)
+                    if encoded.returncode:
+                        raise RuntimeError("FFmpeg出力失敗: " + encoded.stderr.decode("utf-8", "replace")[-1500:])
+                if not pending.is_file() or pending.stat().st_size == 0:
+                    raise OSError("出力ファイルを生成できませんでした")
+                os.replace(pending, target)
+            return len(schedule)
+        finally:
+            self.stop_animation()
+
+    def export_animation_dialog(self):
+        if self.current_scene() is None:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("現在ページ アニメーション出力")
+        form = QFormLayout(dialog)
+        format_box = QComboBox()
+        for label, kind in (("GIF", "gif"), ("APNG", "apng"), ("アニメーションWebP", "webp"),
+                            ("連番PNG（ZIP）", "zip"), ("MP4（FFmpeg）", "mp4")):
+            format_box.addItem(label, kind)
+        duration = QDoubleSpinBox()
+        duration.setRange(0.1, 600.0)
+        duration.setDecimals(1)
+        duration.setValue(self._animation_duration_ms / 1000)
+        duration.setSuffix(" 秒")
+        fps = QSpinBox()
+        fps.setRange(1, 60)
+        fps.setValue(10)
+        scale = QSpinBox()
+        scale.setRange(10, 100)
+        scale.setValue(50)
+        scale.setSuffix(" %")
+        form.addRow("形式", format_box)
+        form.addRow("時間", duration)
+        form.addRow("FPS", fps)
+        form.addRow("出力倍率", scale)
+        details = QLabel("現在ページのみ。白背景。容量上限あり。MP4はFFmpegが必要。")
+        details.setWordWrap(True)
+        form.addRow(details)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        kind = format_box.currentData()
+        default = Path(self._page_export_filename(self.pages[self.current_page_index],
+                                                  self.current_page_index)).with_suffix("." + kind)
+        p, _ = QFileDialog.getSaveFileName(self, "アニメーション出力", str(default),
+                                          f"{kind.upper()} (*.{kind})")
+        if not p:
+            return
+        if not p.lower().endswith("." + kind):
+            p += "." + kind
+        progress = QProgressDialog("フレームを書き出しています…", "中止", 0, 100, self)
+        progress.setWindowTitle("アニメーション出力")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+
+        def report(index, total):
+            progress.setMaximum(total)
+            progress.setValue(index)
+            if index == total:
+                progress.setLabelText("最終エンコード中…")
+            return not progress.wasCanceled()
+
+        try:
+            count = self.export_animation_file(p, kind, round(duration.value() * 1000),
+                                               fps.value(), scale.value(), report)
+            self.statusBar().showMessage(f"アニメーション出力: {count}フレーム / {p}", 5000)
+        except InterruptedError:
+            self.statusBar().showMessage("アニメーション出力を中止しました", 4000)
+        except Exception as exc:
+            QMessageBox.warning(self, "アニメーション出力", str(exc))
+        finally:
+            progress.close()
 
     def export_current_png(self):
         scene = self.current_scene()
