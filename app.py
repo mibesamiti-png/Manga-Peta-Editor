@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QMainWindow, QMessageBox, QPushButton, QSpinBox,
     QToolBar, QVBoxLayout, QWidget, QFontComboBox, QStackedWidget, QColorDialog, QListWidgetItem,
     QDialog, QScrollArea, QGroupBox, QMenu, QDialogButtonBox, QStyleOptionGraphicsItem, QPlainTextEdit,
-    QTabWidget, QTabBar, QToolButton, QSplitter
+    QTabWidget, QTabBar, QToolButton, QSplitter, QSlider
 )
 
 # Keep these geometry helpers inline. The existing .py drag/drop updater
@@ -4437,6 +4437,9 @@ class MangaEditor(QMainWindow):
         self._animation_pixels = 0
         self._animation_errors = []
         self._animation_started = None
+        self._animation_position_ms = 0
+        self._animation_duration_ms = 10_000
+        self._animation_preview_active = False
         self.animation_timer = QTimer(self)
         self.animation_timer.setInterval(20)
         self.animation_timer.timeout.connect(self._animation_tick)
@@ -4522,39 +4525,90 @@ class MangaEditor(QMainWindow):
                 item.update()
         return animated
 
+    def _update_animation_controls(self):
+        if not hasattr(self, "animation_slider"):
+            return
+        playing = self.animation_timer.isActive()
+        self.animation_action.setText("アニメ一時停止" if playing else "アニメ再生")
+        self.animation_play_button.setText("一時停止" if playing else "再生")
+        previous = self.animation_slider.blockSignals(True)
+        try:
+            self.animation_slider.setRange(0, self._animation_duration_ms)
+            self.animation_slider.setValue(self._animation_position_ms)
+        finally:
+            self.animation_slider.blockSignals(previous)
+        self.animation_time_label.setText(
+            f"{self._animation_position_ms / 1000:.3f} / {self._animation_duration_ms / 1000:.3f} 秒"
+        )
+
+    def _set_animation_preview_position(self, time_ms):
+        self._animation_position_ms = max(0, min(int(time_ms), self._animation_duration_ms))
+        count = self.set_animation_time(self._animation_position_ms)
+        self._animation_preview_active = bool(count)
+        self._update_animation_controls()
+        return count
+
     def _animation_tick(self):
         if self._animation_started is None or QApplication.activeModalWidget():
             return
-        if not self.set_animation_time((time.monotonic() - self._animation_started) * 1000):
+        elapsed = max(0, int((time.monotonic() - self._animation_started) * 1000))
+        if not self._set_animation_preview_position(elapsed % self._animation_duration_ms):
             self.stop_animation()
+
+    def _animation_unavailable(self):
+        message = "このページに再生できるアニメーションがありません"
+        if self._animation_errors:
+            message += " / " + self._animation_errors[0]
+        self.stop_animation()
+        self.statusBar().showMessage(message, 5000)
 
     def toggle_animation(self):
         if self.animation_timer.isActive():
-            self.stop_animation()
+            self.pause_animation()
             return
-        self._animation_clips.clear()
-        self._animation_pixels = 0
-        self._animation_errors.clear()
-        if self.set_animation_time(0) == 0:
-            message = "このページに再生できるアニメーションがありません"
-            if self._animation_errors:
-                message += " / " + self._animation_errors[0]
-            self.stop_animation()
-            self.statusBar().showMessage(message, 5000)
+        if self._animation_position_ms >= self._animation_duration_ms:
+            self._animation_position_ms = 0
+        if not self._set_animation_preview_position(self._animation_position_ms):
+            self._animation_unavailable()
             return
-        self._animation_started = time.monotonic()
-        self.animation_action.setText("アニメ停止")
+        self._animation_started = time.monotonic() - self._animation_position_ms / 1000
         self.animation_timer.start()
-        message = "アニメーション再生中（停止で先頭へ）"
+        self._update_animation_controls()
+        message = "アニメーション再生中（ページ範囲をループ）"
         if self._animation_errors:
             message += " / 一部素材を再生できません: " + self._animation_errors[0]
         self.statusBar().showMessage(message, 5000)
 
+    def pause_animation(self):
+        if self.animation_timer.isActive():
+            self._animation_tick()
+        self.animation_timer.stop()
+        self._animation_started = None
+        self._update_animation_controls()
+
+    def seek_animation(self, time_ms):
+        # Scrubbing is always paused. The next Play resumes from that time.
+        self.animation_timer.stop()
+        self._animation_started = None
+        if not self._set_animation_preview_position(time_ms):
+            self._animation_unavailable()
+
+    def set_animation_duration(self, seconds):
+        # Preview-only range, not a serialized project property. AN-4 will
+        # use the same explicit time sampler for deterministic frame export.
+        self.pause_animation()
+        self._animation_duration_ms = max(100, min(600_000, int(round(float(seconds) * 1000))))
+        self._animation_position_ms = min(self._animation_position_ms, self._animation_duration_ms)
+        if self._animation_preview_active:
+            self.seek_animation(self._animation_position_ms)
+        else:
+            self._update_animation_controls()
+
     def stop_animation(self):
         self.animation_timer.stop()
         self._animation_started = None
-        if hasattr(self, "animation_action"):
-            self.animation_action.setText("アニメ再生")
+        self._animation_position_ms = 0
+        self._animation_preview_active = False
         scene = self.current_scene()
         if scene is not None:
             for item in scene.items():
@@ -4574,6 +4628,7 @@ class MangaEditor(QMainWindow):
         self._animation_clips.clear()
         self._animation_pixels = 0
         self._animation_errors.clear()
+        self._update_animation_controls()
 
     def _load_user_settings(self):
         try:
@@ -5105,7 +5160,7 @@ class MangaEditor(QMainWindow):
         add_action("ページ設定", self.open_page_setup)
         add_action("1ページ表示", self.fit_current_page)
         self.animation_action = add_action("アニメ再生", self.toggle_animation)
-        self.animation_action.setToolTip("GIF/APNG/animated WebP・動くEffect: 現在ページのループ再生。停止で先頭フレーム。")
+        self.animation_action.setToolTip("現在ページのアニメーションを再生/一時停止。下部タイムラインの停止で先頭フレーム。")
         add_action("◀ページ", self.prev_page, "Alt+Left")
         add_action("ページ▶", self.next_page, "Alt+Right")
         self.toolbar.addSeparator()
@@ -5702,6 +5757,41 @@ class MangaEditor(QMainWindow):
         wrap_lay = QVBoxLayout(wrap)
         wrap_lay.setContentsMargins(0, 0, 0, 0)
         wrap_lay.addWidget(content, 1)
+
+        # A compact page timeline keeps the existing title and canvas visible.
+        timeline = QWidget()
+        timeline_lay = QHBoxLayout(timeline)
+        timeline_lay.setContentsMargins(6, 0, 6, 0)
+        timeline_lay.setSpacing(6)
+        timeline_lay.addWidget(QLabel("アニメ"))
+        self.animation_play_button = QPushButton("再生")
+        self.animation_play_button.clicked.connect(self.toggle_animation)
+        timeline_lay.addWidget(self.animation_play_button)
+        self.animation_stop_button = QPushButton("停止")
+        self.animation_stop_button.clicked.connect(self.stop_animation)
+        timeline_lay.addWidget(self.animation_stop_button)
+        self.animation_slider = QSlider(Qt.Horizontal)
+        self.animation_slider.setRange(0, self._animation_duration_ms)
+        self.animation_slider.setSingleStep(10)
+        self.animation_slider.setPageStep(100)
+        self.animation_slider.setToolTip("再生位置を指定（シークすると一時停止）")
+        self.animation_slider.valueChanged.connect(self.seek_animation)
+        self.animation_slider.sliderPressed.connect(self.pause_animation)
+        timeline_lay.addWidget(self.animation_slider, 1)
+        self.animation_time_label = QLabel()
+        self.animation_time_label.setMinimumWidth(145)
+        timeline_lay.addWidget(self.animation_time_label)
+        self.animation_duration_spin = QDoubleSpinBox()
+        self.animation_duration_spin.setRange(0.1, 600.0)
+        self.animation_duration_spin.setDecimals(1)
+        self.animation_duration_spin.setSingleStep(1.0)
+        self.animation_duration_spin.setSuffix(" 秒")
+        self.animation_duration_spin.setValue(self._animation_duration_ms / 1000)
+        self.animation_duration_spin.setToolTip("ページのプレビュー再生範囲（プロジェクトには保存しません）")
+        self.animation_duration_spin.valueChanged.connect(self.set_animation_duration)
+        timeline_lay.addWidget(QLabel("範囲"))
+        timeline_lay.addWidget(self.animation_duration_spin)
+        wrap_lay.addWidget(timeline)
         wrap_lay.addWidget(bottom)
         self.setCentralWidget(wrap)
         self.statusBar().showMessage("準備完了")
@@ -7087,6 +7177,7 @@ class MangaEditor(QMainWindow):
         if len(self.pages) <= 1:
             QMessageBox.information(self, "ページ", "最低1ページ必要です。")
             return
+        self.stop_animation()
         self._sync_page_items(self.current_page_index)
         row = self.page_list.currentRow()
         if row < 0:
@@ -7243,6 +7334,7 @@ class MangaEditor(QMainWindow):
         self.update_page_info()
 
     def _restore_history_snapshot(self, snapshot):
+        self.stop_animation()
         scene = self.current_scene()
         if not scene:
             return
