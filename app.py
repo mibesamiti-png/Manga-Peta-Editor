@@ -4468,19 +4468,26 @@ class MangaEditor(QMainWindow):
             pass
 
         backup_dir = target.parent / "update_backups"
-        backup_dir.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%d_%H%M%S")
         safe_current = re.sub(r"[^0-9A-Za-z._-]+", "_", APP_VERSION)
-        backup = backup_dir / f"app_{safe_current}_{stamp}.py"
+        # Multiple updates can happen within the same second. Never overwrite
+        # the previous recovery copy by reusing its timestamped filename.
+        backup = backup_dir / f"app_{safe_current}_{stamp}_{uuid.uuid4().hex}.py"
         temp_target = target.with_name(".app_update_pending.py")
 
         try:
-            # Preserve only genuinely unsaved work before update restart.
+            # An update/restart must not discard unsaved work when the recovery
+            # file cannot be written (disk full, permissions, I/O error).
             if self._has_unsaved_changes():
-                self.auto_save_recovery()
+                if not self.auto_save_recovery():
+                    raise RuntimeError(
+                        "未保存の編集内容を復旧データに保存できなかったため、"
+                        "安全のためアップデートを中止しました。"
+                    )
             else:
                 self.clear_recovery_file()
 
+            backup_dir.mkdir(parents=True, exist_ok=True)
             shutil.copy2(target, backup)
             shutil.copy2(source_path, temp_target)
             self._validate_update_file(temp_target)
@@ -9221,17 +9228,18 @@ class MangaEditor(QMainWindow):
         return data
 
     def auto_save_recovery(self):
+        """Write a recovery checkpoint; report success to the update gate."""
         if not self.pages:
-            return
+            return False
         if not self._has_unsaved_changes():
             # A recovery file for an already-saved/clean document only causes
             # false recovery prompts after a crash or an update.
             self.clear_recovery_file()
-            return
+            return True
+        tmp = self.recovery_path.with_suffix(
+            self.recovery_path.suffix + ".tmp"
+        )
         try:
-            tmp = self.recovery_path.with_suffix(
-                self.recovery_path.suffix + ".tmp"
-            )
             tmp.write_text(
                 json.dumps(self.recovery_data(), ensure_ascii=False, indent=2),
                 encoding="utf-8"
@@ -9240,10 +9248,16 @@ class MangaEditor(QMainWindow):
             self.statusBar().showMessage(
                 "自動復旧データを保存しました", 1800
             )
+            return True
         except Exception as e:
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
             self.statusBar().showMessage(
                 f"自動復旧データの保存に失敗: {e}", 3500
             )
+            return False
 
     def clear_recovery_file(self):
         try:
