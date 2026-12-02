@@ -544,5 +544,104 @@ class AnimationPlaybackTests(unittest.TestCase):
         self.assertLess(second[0], 80)
 
 
+    def test_builtin_presets_are_animated_transparent_and_reusable(self):
+        folder = self.root / "Effect"
+        for kind in app.ANIMATED_EFFECT_PRESETS:
+            with self.subTest(kind=kind):
+                path = app.generate_animated_effect_preset(kind, folder)
+                before = path.read_bytes()
+                self.assertEqual(app.generate_animated_effect_preset(kind, folder), path)
+                self.assertEqual(path.read_bytes(), before)
+                clip = app.decode_animation(path)
+                self.assertGreaterEqual(len(clip.frames), 2)
+                self.assertEqual(clip.duration_ms, 1800 if kind == "blink" else 1200)
+                self.assertTrue(all(p.toImage().pixelColor(127, 127).alpha() == 0
+                                    for p in clip.frames) if kind != "noise" else True)
+                with Image.open(path) as image:
+                    self.assertEqual(image.size, (128, 128))
+                    hashes = set()
+                    transparent = False
+                    for index in range(image.n_frames):
+                        image.seek(index)
+                        frame = image.convert("RGBA")
+                        hashes.add(frame.tobytes())
+                        transparent |= frame.getchannel("A").getextrema()[0] == 0
+                    self.assertGreaterEqual(len(hashes), 2)
+                    self.assertTrue(transparent)
+        with self.assertRaises(ValueError):
+            app.generate_animated_effect_preset("../bad", folder)
+        path = app.generate_animated_effect_preset("rec", folder)
+        path.write_bytes(b"user material")
+        other = app.generate_animated_effect_preset("rec", folder)
+        self.assertNotEqual(other, path)
+        self.assertEqual(path.read_bytes(), b"user material")
+        self.assertIsNotNone(app.decode_animation(other))
+
+    def test_preset_rec_and_blink_timing(self):
+        folder = self.root / "Effect"
+        rec = app.decode_animation(app.generate_animated_effect_preset("rec", folder))
+        on = rec.frames[rec.frame_index(0)].toImage()
+        off = rec.frames[rec.frame_index(650)].toImage()
+        self.assertGreater(on.pixelColor(15, 15).alpha(), 200)
+        self.assertEqual(off.pixelColor(15, 15).alpha(), 0)
+        self.assertEqual(on.pixelColor(31, 15), off.pixelColor(31, 15))
+        blink = app.decode_animation(app.generate_animated_effect_preset("blink", folder))
+        self.assertEqual(blink.frames[blink.frame_index(0)].toImage().pixelColor(64, 64).alpha(), 0)
+        self.assertGreater(blink.frames[blink.frame_index(1350)].toImage().pixelColor(64, 64).alpha(), 240)
+        self.assertEqual(blink.frames[blink.frame_index(1799)].toImage().pixelColor(64, 64).alpha(), 0)
+
+    def test_preset_browser_to_portable_project_and_export(self):
+        folder = self.root / "Effect"
+        white = self.root / "white.png"
+        Image.new("RGBA", (128, 128), "white").save(white)
+        with patch.object(app, "APP_DIR", self.root), patch.object(app, "EFFECT_DIR", folder):
+            item = self.editor.add_image(str(white), QPointF(100, 100))
+            with patch.object(app.QInputDialog, "getItem",
+                              return_value=(app.ANIMATED_EFFECT_PRESETS["rec"], True)):
+                self.editor.animated_preset_button.click()
+            self.assertEqual(self.editor.effect_category_combo.currentText(), "Animated Presets")
+            selected = self.editor.effect_asset_list.currentItem()
+            self.assertIsNotNone(selected)
+            source = Path(selected.data(app.Qt.UserRole))
+            self.assertTrue(source.is_file())
+            self.editor.apply_selected_effect_asset()
+            self.assertEqual(len(item.effects), 1)
+            self.editor.seek_animation(650)
+            self.assertEqual(item.pixmap().toImage().pixelColor(15, 15).getRgb(),
+                             (255, 255, 255, 255))
+            self.editor.seek_animation(0)
+            c = item.pixmap().toImage().pixelColor(15, 15)
+            self.assertGreater(c.red(), c.green() + 100)
+            self.editor.effect_undo()
+            self.assertFalse(item.effects)
+            self.editor.effect_redo()
+            self.assertEqual(len(item.effects), 1)
+            target = self.root / "presets.mpe.json"
+            self.assertTrue(self.editor._save_project_to(target))
+            data = json.loads(target.read_text(encoding="utf-8"))
+            source.unlink()
+            self.editor.load_project_data(data, project_path=str(target))
+            restored = next(i for i in self.editor.current_scene().items()
+                            if isinstance(i, app.ImageItem))
+            self.assertTrue(Path(restored.effects[0]["path"]).is_file())
+            self.editor._mark_saved_content()
+            before = json.loads(json.dumps(self.editor.project_data()))
+            history = self.editor.pages[0]["history_index"]
+            output = self.root / "rec.apng"
+            self.assertEqual(self.editor.export_animation_file(output, "apng", 1200, 10, 100), 12)
+            with Image.open(output) as movie:
+                self.assertGreaterEqual(movie.n_frames, 2)
+                movie.seek(0)
+                red = movie.convert("RGB").getpixel((115, 115))
+                movie.seek(movie.n_frames - 1)
+                white_pixel = movie.convert("RGB").getpixel((115, 115))
+                self.assertGreater(red[0], red[1] + 100)
+                self.assertEqual(white_pixel, (255, 255, 255))
+            self.assertEqual(self.editor.project_data(), before)
+            self.assertEqual(self.editor.pages[0]["history_index"], history)
+            self.assertFalse(self.editor._has_unsaved_changes())
+            self.assertEqual(self.editor._animation_pixels, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
