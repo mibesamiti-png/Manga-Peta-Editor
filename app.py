@@ -15,7 +15,8 @@ import subprocess
 import time
 from pathlib import Path
 
-from PIL import Image, ImageFilter, ImageEnhance, ImageOps
+from PIL import Image, ImageFilter, ImageEnhance, ImageOps, ImageDraw
+import random
 
 from PySide6.QtCore import Qt, QRectF, QPointF, QBuffer, QByteArray, QIODevice, QSize, QTimer
 from PySide6.QtGui import (
@@ -453,6 +454,107 @@ def decode_animation(path, pixel_budget=ANIMATION_PIXEL_BUDGET):
             # Zero/absent delays are not useful for timed playback.
             durations.append(max(10, int(duration or 100)))
         return AnimationClip(frames, durations)
+
+
+ANIMATED_EFFECT_PRESETS = {
+    "sparkle": "キラキラ",
+    "heart": "浮かぶハート",
+    "noise": "映像ノイズ",
+    "rec": "REC点滅",
+    "blink": "まばたき用（目元に配置）",
+}
+
+
+def animated_preset_frames(kind):
+    """Small deterministic transparent overlays; no external artwork."""
+    if kind not in ANIMATED_EFFECT_PRESETS:
+        raise ValueError("不明なアニメーションプリセットです")
+    size = 128
+    frames, delays = [], []
+    for index in range(12):
+        image = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(image)
+        phase = index / 12.0
+        if kind == "sparkle":
+            for x, y, radius, offset in ((32, 34, 18, 0), (92, 73, 22, 4),
+                                          (27, 103, 11, 8), (98, 22, 9, 2)):
+                pulse = max(0.0, math.sin(2 * math.pi * (index + offset) / 12))
+                r = max(1, round(radius * (0.3 + 0.7 * pulse)))
+                alpha = round(235 * pulse)
+                if alpha:
+                    points = [(x, y-r), (x+r*.22, y-r*.22), (x+r, y),
+                              (x+r*.22, y+r*.22), (x, y+r), (x-r*.22, y+r*.22),
+                              (x-r, y), (x-r*.22, y-r*.22)]
+                    draw.polygon(points, fill=(255, 242, 156, alpha))
+                    draw.line((x-r//2, y, x+r//2, y), fill=(255, 255, 255, alpha), width=2)
+        elif kind == "heart":
+            for x, offset in ((38, 0), (88, 6)):
+                t = ((index + offset) % 12) / 12
+                y = 100 - 76 * t
+                alpha = round(220 * math.sin(math.pi * t))
+                if alpha > 0:
+                    pts = []
+                    for j in range(40):
+                        angle = 2 * math.pi * j / 40
+                        px = 16 * math.sin(angle) ** 3
+                        py = 13*math.cos(angle)-5*math.cos(2*angle)-2*math.cos(3*angle)-math.cos(4*angle)
+                        pts.append((x+px*.85, y-py*.85))
+                    draw.polygon(pts, fill=(255, 100, 156, alpha))
+        elif kind == "noise":
+            rng = random.Random(1907 + index)
+            for _ in range(180):
+                x, y = rng.randrange(size), rng.randrange(size)
+                gray = rng.choice((0, 255))
+                draw.rectangle((x, y, min(127, x+1), y),
+                               fill=(gray, gray, gray, rng.randrange(15, 95)))
+            y = (index * 11) % size
+            draw.line((0, y, 127, y), fill=(255, 255, 255, 45), width=2)
+        elif kind == "rec":
+            # Fixed REC lettering drawn as line strokes, independent of fonts.
+            color = (255, 54, 54, 235)
+            if index < 6:
+                draw.ellipse((8, 9, 23, 24), fill=color)
+            draw.line([(31,24),(31,9),(40,9),(43,12),(43,15),(40,17),(31,17),
+                       (43,24)], fill=color, width=2)
+            draw.line([(57,9),(48,9),(48,24),(57,24)], fill=color, width=2)
+            draw.line((48,16,55,16), fill=color, width=2)
+            draw.line([(72,9),(64,9),(61,12),(61,21),(64,24),(72,24)], fill=color, width=2)
+        elif kind == "blink":
+            # A manually positioned stylized eyelid mask, not face tracking.
+            # Transparent open frames leave the user's artwork untouched.
+            if index in (8, 9, 10):
+                closure = 1.0 if index == 9 else 0.55
+                depth = round(14 * closure)
+                draw.ellipse((18, 64-depth, 110, 64+depth), fill=(244, 210, 189, 255))
+                draw.arc((20, 64-depth, 108, 64+depth), 0, 180,
+                         fill=(54, 34, 36, 255), width=4)
+        frames.append(image)
+        delays.append(150 if kind == "blink" else 100)
+    return frames, delays
+
+
+def generate_animated_effect_preset(kind, effect_dir):
+    """Create a reusable APNG without replacing any existing user material."""
+    frames, delays = animated_preset_frames(kind)
+    buffer = io.BytesIO()
+    frames[0].save(buffer, format="PNG", save_all=True,
+                   append_images=frames[1:], duration=delays,
+                   loop=0, disposal=0, blend=0)
+    payload = buffer.getvalue()
+    folder = Path(effect_dir) / "Animated Presets"
+    folder.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(payload).hexdigest()[:16]
+    target = folder / f"{kind}_{digest}.apng"
+    # Identical preset bytes are reused; different user bytes never overwritten.
+    while True:
+        try:
+            with target.open("xb") as handle:
+                handle.write(payload)
+            return target
+        except FileExistsError:
+            if target.read_bytes() == payload:
+                return target
+            target = folder / f"{kind}_{digest}_{uuid.uuid4().hex[:8]}.apng"
 
 
 def animation_export_schedule(duration_ms, fps, gif=False):
@@ -5599,6 +5701,9 @@ class MangaEditor(QMainWindow):
         effect_asset_apply = QPushButton("選択素材エフェクトを適用")
         effect_asset_apply.clicked.connect(self.apply_selected_effect_asset)
         effect_lay.addWidget(effect_asset_apply)
+        self.animated_preset_button = QPushButton("動く演出プリセット…")
+        self.animated_preset_button.clicked.connect(self.create_animated_preset_dialog)
+        effect_lay.addWidget(self.animated_preset_button)
 
         overlay_manage = QHBoxLayout()
         overlay_edit = QPushButton("適用済みを調整…")
@@ -6166,6 +6271,33 @@ class MangaEditor(QMainWindow):
                     "name": Path(path).name,
                 })
         return sources
+
+    def create_animated_preset(self, kind):
+        path = generate_animated_effect_preset(kind, EFFECT_DIR)
+        self.refresh_effect_asset_browser()
+        self.effect_category_combo.setCurrentText("Animated Presets")
+        for row in range(self.effect_asset_list.count()):
+            item = self.effect_asset_list.item(row)
+            if Path(item.data(Qt.UserRole)).resolve() == path.resolve():
+                self.effect_asset_list.setCurrentRow(row)
+                break
+        self.statusBar().showMessage("動く素材を生成しました。選択素材エフェクトを適用できます。", 5000)
+        return path
+
+    def create_animated_preset_dialog(self):
+        keys = list(ANIMATED_EFFECT_PRESETS)
+        labels = [ANIMATED_EFFECT_PRESETS[k] for k in keys]
+        label, ok = QInputDialog.getItem(
+            self, "動く演出プリセット",
+            "透過アニメーション素材を生成します（まばたきは目元への手動調整が必要）。",
+            labels, 0, False,
+        )
+        if not ok:
+            return
+        try:
+            self.create_animated_preset(keys[labels.index(label)])
+        except Exception as exc:
+            QMessageBox.warning(self, "動く演出プリセット", str(exc))
 
     def scan_effect_assets(self):
         try:
