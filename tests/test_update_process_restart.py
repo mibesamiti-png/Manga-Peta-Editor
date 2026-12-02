@@ -35,6 +35,10 @@ def run(ns):
     build = ns["QA_BUILD"]
     status = root / (build + "_result.json")
     evidence = {"build": build, "pid": os.getpid(), "pass": False}
+    pid_file = root / (build + "_pid.txt")
+    pid_tmp = pid_file.with_suffix(".tmp")
+    pid_tmp.write_text(str(os.getpid()), encoding="ascii")
+    pid_tmp.replace(pid_file)
     qapp = QApplication(sys.argv)
     editor = None
     failure = []
@@ -178,7 +182,9 @@ def run(ns):
     finally:
         # No user's files are used. Do not close a dirty child via a discard
         # prompt; the test exits the event loop after checking its checkpoint.
-        status.write_text(json.dumps(evidence, ensure_ascii=False), encoding="utf-8")
+        pending = status.with_suffix(".tmp")
+        pending.write_text(json.dumps(evidence, ensure_ascii=False), encoding="utf-8")
+        pending.replace(status)
     return 0 if evidence["pass"] else 1
 '''
 
@@ -221,7 +227,35 @@ class UpdateProcessRestartTests(unittest.TestCase):
                     stdout=log, stderr=subprocess.STDOUT, timeout=25,
                 )
                 child_status = root / "new_result.json"
+                pid_path = root / "new_pid.txt"
                 deadline = time.monotonic() + 15
+                while not pid_path.is_file() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+
+                # The relaunched process inherits the log handle. Its result
+                # marker alone is not proof of OS process termination. Wait
+                # for the Windows process object before reading/removing logs.
+                if pid_path.is_file():
+                    import _winapi
+                    pid = int(pid_path.read_text(encoding="ascii"))
+                    self.assertNotEqual(pid, os.getpid())
+                    handle = None
+                    try:
+                        handle = _winapi.OpenProcess(0x00100000 | 0x1000, False, pid)
+                    except OSError as exc:
+                        # ERROR_INVALID_PARAMETER: process already exited.
+                        if exc.winerror != 87:
+                            raise
+                    if handle is not None:
+                        try:
+                            self.assertEqual(
+                                _winapi.WaitForSingleObject(handle, 15000),
+                                0, "restarted process did not exit",
+                            )
+                            self.assertEqual(_winapi.GetExitCodeProcess(handle), 0)
+                        finally:
+                            _winapi.CloseHandle(handle)
+
                 while not child_status.is_file() and time.monotonic() < deadline:
                     time.sleep(0.05)
                 log.flush()
