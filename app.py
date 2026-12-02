@@ -10075,11 +10075,11 @@ class MangaEditor(QMainWindow):
                 Qt.IgnoreAspectRatio,
             )
             painter.end()
+            return image
+        finally:
             for item in selected:
                 if item.scene() == scene:
                     item.setSelected(True)
-            return image
-        finally:
             scene.blockSignals(previous_block)
 
     @staticmethod
@@ -10140,6 +10140,22 @@ class MangaEditor(QMainWindow):
             raise RuntimeError("MP4出力にはFFmpegが必要です。PATHにffmpegを設定してください。")
         if not target.parent.is_dir():
             raise ValueError("出力先フォルダが存在しません")
+        destination = target.resolve()
+        for page in self.pages:
+            for item in page["scene"].items():
+                if isinstance(item, ImageItem):
+                    source = item.source_path
+                    overlays = [e for e in item.effects if e.get("type") == "overlay"]
+                elif isinstance(item, PanelItem):
+                    source = item.image_path
+                    overlays = item.panel_overlays
+                else:
+                    continue
+                if source and Path(source).resolve() == destination:
+                    raise ValueError("編集中の画像素材と同じファイルへは出力できません")
+                if any(e.get("path") and resolve_effect_path(e["path"]).resolve() == destination
+                       for e in overlays):
+                    raise ValueError("編集中のEffect素材と同じファイルへは出力できません")
         self.stop_animation()
         # Preserve the old destination until every frame and encoding succeed.
         try:
