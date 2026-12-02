@@ -32,6 +32,13 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: python -m unittest discover -v -s tests -p "test_*.py"
 
+      - name: Compact layout on native Qt Windows backend
+        env:
+          QT_QPA_PLATFORM: windows
+          MPE_GUI_QA_OUTPUT: gui-qa-artifacts
+          PYTHONUNBUFFERED: "1"
+        run: python -m unittest discover -v -s tests -p "test_gui_qtest.py" -k test_small_window_scroll_reaches_panel_effect_and_page_controls
+
       - name: Upload synthetic GUI screenshots
         if: always()
         uses: actions/upload-artifact@v4
