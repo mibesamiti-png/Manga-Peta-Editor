@@ -17,7 +17,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QPoint, QPointF, QMimeData, Qt, QUrl
 from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QImage
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QPushButton, QScrollArea
 
 import app
 from app import MangaEditor, PanelItem, QRectF
@@ -113,6 +113,105 @@ class GUIQTest(unittest.TestCase):
             destination = Path(path)
             destination.mkdir(parents=True, exist_ok=True)
             self.assertTrue(image.save(str(destination / name)))
+
+    def test_small_window_scroll_reaches_panel_effect_and_page_controls(self):
+        panel = self.add_panel()
+        self.editor.add_page()
+        editor = self.editor
+
+        def click_scrolled(scroll, widget):
+            self.assertIsInstance(scroll, QScrollArea)
+            scroll.ensureWidgetVisible(widget, 0, 0)
+            QApplication.processEvents()
+            center = widget.rect().center()
+            self.assertTrue(widget.isEnabled(), "disabled control: " + str(widget))
+            self.assertTrue(widget.visibleRegion().contains(center),
+                            "clipped control: " + str(widget))
+            self.assertTrue(scroll.viewport().rect().contains(
+                widget.mapTo(scroll.viewport(), center)
+            ), "control center is outside scroll viewport")
+            QTest.mouseClick(widget, Qt.LeftButton, Qt.NoModifier, center)
+            QApplication.processEvents()
+
+        def select_mode(index):
+            tabs = editor.mode_tabs
+            point = tabs.tabRect(index).center()
+            self.assertTrue(tabs.visibleRegion().contains(point))
+            QTest.mouseClick(tabs, Qt.LeftButton, Qt.NoModifier, point)
+            QApplication.processEvents()
+            self.assertEqual(editor.mode_combo.currentIndex(), index)
+            return editor.mode_stack.currentWidget()
+
+        def button(scroll, label):
+            buttons = [b for b in scroll.widget().findChildren(QPushButton)
+                       if b.text() == label]
+            self.assertEqual(len(buttons), 1, label)
+            return buttons[0]
+
+        sizes = [(1366, 768), (900, 560)]
+        # Windows platform backend may have a smaller virtual desktop than
+        # 1366x768. Check the smaller client on that backend, both offscreen.
+        if QApplication.platformName() == "windows":
+            sizes = [(900, 560)]
+        for width, height in sizes:
+            with self.subTest(width=width, height=height, platform=QApplication.platformName()):
+                editor.resize(width, height)
+                QApplication.processEvents()
+                self.assertEqual((editor.width(), editor.height()), (width, height))
+                self.assertGreater(editor.view.viewport().width(), 100)
+                self.assertGreater(editor.view.viewport().height(), 100)
+                for edit in (editor.title_edit, editor.episode_edit):
+                    self.assertTrue(edit.visibleRegion().contains(edit.rect().center()))
+
+                left = editor.main_splitter.widget(0)
+                left.ensureWidgetVisible(editor.page_list, 0, 0)
+                editor.page_list.scrollToItem(editor.page_list.item(0))
+                QApplication.processEvents()
+                p = editor.page_list.visualItemRect(editor.page_list.item(0)).center()
+                self.assertTrue(editor.page_list.viewport().visibleRegion().contains(p))
+                QTest.mouseClick(editor.page_list.viewport(), Qt.LeftButton, Qt.NoModifier, p)
+                QApplication.processEvents()
+                self.assertEqual(editor.current_page_index, 0)
+                editor.fit_current_page()
+                self.click_panel()
+                self.assertTrue(panel.isSelected())
+
+                scroll = select_mode(1)
+                self.assertGreater(scroll.verticalScrollBar().maximum(), 0)
+                click_scrolled(scroll, editor.corner_edit_button)
+                self.assertTrue(panel.corner_edit_enabled)
+                click_scrolled(scroll, editor.corner_edit_button)
+                self.assertFalse(panel.corner_edit_enabled)
+                split = button(scroll, "選択コマをN分割")
+                scroll.ensureWidgetVisible(split, 0, 0)
+                QApplication.processEvents()
+                self.assertTrue(split.visibleRegion().contains(split.rect().center()))
+                self.maybe_save_qa_image(
+                    f"small_panel_{width}x{height}_{QApplication.platformName()}.png",
+                    editor.grab().toImage(),
+                )
+
+                scroll = select_mode(2)
+                self.assertGreater(scroll.verticalScrollBar().maximum(), 0)
+                count = len(panel.image_effects)
+                click_scrolled(scroll, button(scroll, "選択画像 / コマ内画像へ適用"))
+                self.assertEqual(len(panel.image_effects), count + 1)
+                self.maybe_save_qa_image(
+                    f"small_effect_{width}x{height}_{QApplication.platformName()}.png",
+                    editor.grab().toImage(),
+                )
+                click_scrolled(scroll, editor.effect_undo_btn)
+                self.assertEqual(len(panel.image_effects), count)
+
+                editor.page_list.scrollToItem(editor.page_list.item(1))
+                left.ensureWidgetVisible(editor.page_list, 0, 0)
+                QApplication.processEvents()
+                p = editor.page_list.visualItemRect(editor.page_list.item(1)).center()
+                self.assertTrue(editor.page_list.viewport().visibleRegion().contains(p))
+                QTest.mouseClick(editor.page_list.viewport(), Qt.LeftButton, Qt.NoModifier, p)
+                QApplication.processEvents()
+                self.assertEqual(editor.current_page_index, 1)
+                select_mode(0)
 
     def test_real_mouse_selection_and_g_keyboard_cancel_commit(self):
         panel = self.add_panel()
