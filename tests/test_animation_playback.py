@@ -291,5 +291,129 @@ class AnimationPlaybackTests(unittest.TestCase):
                 self.assertEqual(a, 255)
 
 
+    def test_timeline_seek_pause_resume_stop_preserves_document(self):
+        item = self.editor.add_image(str(self.gif), QPointF(20, 20))
+        self.editor._mark_saved_content()
+        before = json.loads(json.dumps(self.editor.project_data()))
+        history = self.editor.pages[0]["history_index"]
+        self.editor.show()
+        QTest.qWait(20)
+        self.editor.animation_duration_spin.setValue(1.0)
+        slider = self.editor.animation_slider
+        slider.setValue(150)
+        self.assertFalse(self.editor.animation_timer.isActive())
+        self.assertEqual(self.editor._animation_position_ms, 150)
+        self.assert_blue(item.pixmap())
+        self.assertEqual(self.editor.animation_time_label.text(), "0.150 / 1.000 秒")
+        QTest.mouseClick(self.editor.animation_play_button, app.Qt.LeftButton)
+        self.assertTrue(self.editor.animation_timer.isActive())
+        self.assertEqual(self.editor.animation_play_button.text(), "一時停止")
+        # Advance the clock deterministically, rather than relying on scheduler speed.
+        self.editor._animation_started = 100.0
+        with patch.object(app.time, "monotonic", return_value=100.25):
+            self.editor._animation_tick()
+            QTest.mouseClick(self.editor.animation_play_button, app.Qt.LeftButton)
+        self.assertFalse(self.editor.animation_timer.isActive())
+        paused = slider.value()
+        self.assertEqual(paused, 250)
+        QTest.qWait(40)
+        self.assertEqual(slider.value(), paused)
+        self.assert_blue(item.pixmap())
+        QTest.mouseClick(self.editor.animation_play_button, app.Qt.LeftButton)
+        self.assertTrue(self.editor.animation_timer.isActive())
+        self.assertAlmostEqual((app.time.monotonic() - self.editor._animation_started) * 1000,
+                               paused, delta=100)
+        slider.setValue(30)
+        self.assertFalse(self.editor.animation_timer.isActive())
+        self.assert_red(item.pixmap())
+        QTest.mouseClick(self.editor.animation_stop_button, app.Qt.LeftButton)
+        self.assertEqual(slider.value(), 0)
+        self.assertEqual(self.editor._animation_pixels, 0)
+        self.assertFalse(self.editor._animation_preview_active)
+        self.assertEqual(self.editor.project_data(), before)
+        self.assertEqual(self.editor.pages[0]["history_index"], history)
+        self.assertFalse(self.editor._has_unsaved_changes())
+
+    def test_timeline_range_wrap_and_end_seek(self):
+        item = self.editor.add_image(str(self.gif))
+        self.editor.animation_duration_spin.setValue(0.5)
+        self.editor.seek_animation(500)
+        self.assertEqual(self.editor.animation_slider.maximum(), 500)
+        self.assertEqual(self.editor.animation_slider.value(), 500)
+        self.assert_blue(item.pixmap())
+        self.editor.toggle_animation()
+        self.assertEqual(self.editor.animation_slider.value(), 0)
+        self.assert_red(item.pixmap())
+        # Use binary-exact clock values to avoid float truncation at a
+        # millisecond boundary. 750 ms wraps to 250 ms in a 500 ms range.
+        self.editor._animation_started = 100.0
+        with patch.object(app.time, "monotonic", return_value=100.75):
+            self.editor._animation_tick()
+        self.assertEqual(self.editor.animation_slider.value(), 250)
+        self.editor._animation_started = app.time.monotonic() - 0.25
+        self.assert_blue(item.pixmap())
+        self.editor.animation_duration_spin.setValue(0.1)
+        self.assertFalse(self.editor.animation_timer.isActive())
+        self.assertEqual(self.editor.animation_slider.maximum(), 100)
+        self.assertEqual(self.editor.animation_slider.value(), 100)
+        self.assert_blue(item.pixmap())
+        self.editor.stop_animation()
+        self.assert_red(item.pixmap())
+
+    def test_timeline_page_switch_and_history_reset_preview(self):
+        item = self.editor.add_image(str(self.gif))
+        self.editor.seek_animation(150)
+        self.assert_blue(item.pixmap())
+        self.editor.add_page()
+        self.assertEqual(self.editor.animation_slider.value(), 0)
+        self.assertFalse(self.editor._animation_preview_active)
+        self.assertEqual(self.editor._animation_pixels, 0)
+        self.editor.seek_animation(150)
+        self.assertEqual(self.editor.animation_slider.value(), 0)
+        self.assertFalse(self.editor.animation_timer.isActive())
+        self.editor.page_list.setCurrentRow(0)
+        restored = next(i for i in self.editor.current_scene().items()
+                        if isinstance(i, app.ImageItem))
+        self.assert_red(restored.pixmap())
+        self.editor.seek_animation(150)
+        self.assert_blue(restored.pixmap())
+        self.editor.undo()
+        self.assertEqual(self.editor.animation_slider.value(), 0)
+        self.assertEqual(self.editor._animation_pixels, 0)
+        self.assertFalse(self.editor._animation_preview_active)
+        self.editor.redo()
+        restored = next(i for i in self.editor.current_scene().items()
+                        if isinstance(i, app.ImageItem))
+        self.assert_red(restored.pixmap())
+        self.editor.seek_animation(150)
+        self.editor.delete_page()
+        self.assertFalse(self.editor.animation_timer.isActive())
+        self.assertEqual(self.editor.animation_slider.value(), 0)
+        self.assertEqual(self.editor._animation_pixels, 0)
+
+    def test_timeline_small_window_controls_reachable(self):
+        self.editor.show()
+        # Finish the queued startup fit before testing a requested size.
+        QTest.qWait(30)
+        self.editor.resize(900, 560)
+        QApplication.processEvents()
+        self.assertEqual((self.editor.width(), self.editor.height()), (900, 560))
+        self.assertGreater(self.editor.view.viewport().height(), 100)
+        for control in (self.editor.animation_play_button,
+                        self.editor.animation_stop_button,
+                        self.editor.animation_slider,
+                        self.editor.animation_duration_spin,
+                        self.editor.animation_time_label,
+                        self.editor.title_edit):
+            self.assertTrue(control.visibleRegion().contains(control.rect().center()),
+                            "clipped: " + str(control))
+        self.editor.add_image(str(self.gif))
+        self.editor.animation_slider.setFocus()
+        self.editor.animation_slider.setValue(100)
+        QTest.keyClick(self.editor.animation_slider, app.Qt.Key_Right)
+        self.assertEqual(self.editor.animation_slider.value(), 110)
+        self.assertFalse(self.editor.animation_timer.isActive())
+
+
 if __name__ == "__main__":
     unittest.main()
