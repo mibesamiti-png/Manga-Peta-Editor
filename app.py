@@ -1,4 +1,5 @@
 import sys
+from bisect import bisect_right
 import json
 import io
 import zipfile
@@ -254,7 +255,10 @@ DEFAULT_CANVAS_H = 1697
 # Backward-compatible defaults; runtime uses editor.canvas_w / editor.canvas_h.
 CANVAS_W = DEFAULT_CANVAS_W
 CANVAS_H = DEFAULT_CANVAS_H
-IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".apng"}
+ANIMATION_EXTS = {".gif", ".png", ".apng", ".webp"}
+ANIMATION_PIXEL_BUDGET = 16_000_000
+ANIMATION_FRAME_LIMIT = 300
 
 APP_DIR = Path(__file__).resolve().parent
 EFFECT_DIR = APP_DIR / "Effect"
@@ -379,6 +383,69 @@ def pil_to_pixmap(pil):
     return QPixmap.fromImage(qimg)
 
 
+
+class AnimationClip:
+    """Bounded composited RGBA frames and original per-frame timing.
+
+    Pillow decodes GIF disposal, APNG blend/disposal and animated WebP into
+    full canvas frames. APNG's optional poster is not an animation frame.
+    Preview loops all clips against one shared page-relative clock.
+    """
+    def __init__(self, frames, durations):
+        self.frames = frames
+        self.ends = []
+        total = 0
+        for duration in durations:
+            total += duration
+            self.ends.append(total)
+        self.duration_ms = total
+        self.pixel_count = sum(p.width() * p.height() for p in frames)
+
+    def frame_index(self, time_ms):
+        return bisect_right(self.ends, max(0, int(time_ms)) % self.duration_ms)
+
+
+def load_image_pixmap(path):
+    """Keep ordinary Qt image behavior; decode animated first frames via Pillow."""
+    if not path:
+        return QPixmap()
+    if Path(path).suffix.lower() in ANIMATION_EXTS:
+        try:
+            with Image.open(path) as image:
+                if getattr(image, "is_animated", False):
+                    image.seek(1 if image.info.get("default_image") else 0)
+                    return pil_to_pixmap(image.convert("RGBA"))
+                if Path(path).suffix.lower() in {".gif", ".apng", ".webp"}:
+                    return pil_to_pixmap(image.convert("RGBA"))
+        except Exception:
+            pass
+    return QPixmap(str(path))
+
+
+def decode_animation(path, pixel_budget=ANIMATION_PIXEL_BUDGET):
+    """Return None for static sources, or a bounded clip; reject oversized clips."""
+    if not path or Path(path).suffix.lower() not in ANIMATION_EXTS:
+        return None
+    with Image.open(path) as image:
+        if not getattr(image, "is_animated", False):
+            return None
+        start = 1 if image.info.get("default_image") else 0
+        count = int(image.n_frames) - start
+        if count < 2:
+            return None
+        if count > ANIMATION_FRAME_LIMIT or image.width * image.height * count > pixel_budget:
+            raise ValueError("アニメーションのフレーム数またはメモリ上限を超えています")
+        frames, durations = [], []
+        for index in range(start, start + count):
+            image.seek(index)
+            frame = image.convert("RGBA")
+            duration = image.info.get("duration", 100)
+            frames.append(pil_to_pixmap(frame))
+            # Zero/absent delays are not useful for timed playback.
+            durations.append(max(10, int(duration or 100)))
+        return AnimationClip(frames, durations)
+
+
 def mosaic_region(pil, box, cell=18):
     x0, y0, x1, y1 = [int(v) for v in box]
     x0 = max(0, min(pil.width, x0))
@@ -461,6 +528,8 @@ class ImageItem(QGraphicsPixmapItem):
         super().__init__(pixmap)
         self.source_path = source_path
         self.original_pixmap = original_pixmap or pixmap
+        self._animation_pixmap = None
+        self._animation_frame_key = None
         self.effects = json.loads(json.dumps(effects or []))
         self.effect_uid = uuid.uuid4().hex
         self._resizing = False
@@ -579,9 +648,13 @@ class ImageItem(QGraphicsPixmapItem):
         event.accept()
 
     def rebuild_effects(self):
-        if self.original_pixmap.isNull():
+        base = self._animation_pixmap if self._animation_pixmap is not None else self.original_pixmap
+        if base.isNull():
             return
-        pil = pixmap_to_pil(self.original_pixmap)
+        if not self.effects:
+            self.setPixmap(base)
+            return
+        pil = pixmap_to_pil(base)
         for effect in self.effects:
             kind = effect.get("type")
             if kind == "mosaic":
@@ -661,14 +734,16 @@ class ImageItem(QGraphicsPixmapItem):
 
     def restore_original(self):
         self.effects.clear()
-        self.setPixmap(self.original_pixmap)
+        self.rebuild_effects()
 
     def replace_image(self, path):
-        pix = QPixmap(path)
+        pix = load_image_pixmap(path)
         if pix.isNull():
             return False
         self.source_path = path
         self.original_pixmap = pix
+        self._animation_pixmap = None
+        self._animation_frame_key = None
         self.rebuild_effects()
         if not self.effects:
             self.setPixmap(pix)
@@ -1340,7 +1415,9 @@ class PanelItem(QGraphicsRectItem):
     def __init__(self, rect, image_path="", image_zoom=1.0, image_offset=None, skew=0.0, custom_points=None, image_effects=None, panel_texts=None, panel_overlays=None):
         super().__init__(rect)
         self.image_path = image_path or ""
-        self.original_image_pixmap = QPixmap(self.image_path) if self.image_path else QPixmap()
+        self.original_image_pixmap = load_image_pixmap(self.image_path)
+        self._animation_pixmap = None
+        self._animation_frame_key = None
         self.image_pixmap = QPixmap(self.original_image_pixmap)
         self.image_effects = json.loads(json.dumps(image_effects or []))
         self.panel_texts = json.loads(json.dumps(panel_texts or []))
@@ -1487,11 +1564,13 @@ class PanelItem(QGraphicsRectItem):
         self.update()
 
     def set_image(self, path):
-        pix = QPixmap(path)
+        pix = load_image_pixmap(path)
         if pix.isNull():
             return False
         self.image_path = path
         self.original_image_pixmap = pix
+        self._animation_pixmap = None
+        self._animation_frame_key = None
         self.image_pixmap = QPixmap(pix)
         self.image_effects = []
         self.image_zoom = 1.0
@@ -1500,9 +1579,14 @@ class PanelItem(QGraphicsRectItem):
         return True
 
     def rebuild_image_effects(self):
-        if self.original_image_pixmap.isNull():
+        base = self._animation_pixmap if self._animation_pixmap is not None else self.original_image_pixmap
+        if base.isNull():
             return
-        pil = pixmap_to_pil(self.original_image_pixmap)
+        if not self.image_effects:
+            self.image_pixmap = QPixmap(base)
+            self.update()
+            return
+        pil = pixmap_to_pil(base)
         for effect in self.image_effects:
             kind = effect.get("type")
             if kind == "mosaic":
@@ -1565,7 +1649,7 @@ class PanelItem(QGraphicsRectItem):
         if self.original_image_pixmap.isNull():
             return False
         self.image_effects = []
-        self.image_pixmap = QPixmap(self.original_image_pixmap)
+        self.rebuild_image_effects()
         self.update()
         return True
 
@@ -1828,6 +1912,8 @@ class PanelItem(QGraphicsRectItem):
             editor.record_history()
         elif action == clear_image:
             self.image_path = ""
+            self._animation_pixmap = None
+            self._animation_frame_key = None
             self.original_image_pixmap = QPixmap()
             self.image_pixmap = QPixmap()
             self.image_effects = []
@@ -3917,7 +4003,7 @@ class PanelDetailDialog(QDialog):
 
     def choose_file(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "コマ画像を選択", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp)"
+            self, "コマ画像を選択", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.apng)"
         )
         if path and self.working_panel.set_image(path):
             self.preview.update()
@@ -4196,6 +4282,8 @@ class PanelDetailDialog(QDialog):
         work = self.working_panel
         effect_before = self.editor._capture_effect_state([src])
         src.image_path = work.image_path
+        src._animation_pixmap = None
+        src._animation_frame_key = None
         src.original_image_pixmap = QPixmap(work.original_image_pixmap)
         src.image_pixmap = QPixmap(work.image_pixmap)
         src.image_effects = json.loads(json.dumps(work.image_effects))
@@ -4332,6 +4420,13 @@ class MangaEditor(QMainWindow):
         self._restarting_for_update = False
         self.effect_history_by_page = {}
         self.recovery_path = Path(tempfile.gettempdir()) / "manga_peta_editor_recovery.mpe.json"
+        self._animation_clips = {}
+        self._animation_pixels = 0
+        self._animation_errors = []
+        self._animation_started = None
+        self.animation_timer = QTimer(self)
+        self.animation_timer.setInterval(20)
+        self.animation_timer.timeout.connect(self._animation_tick)
         self._load_user_settings()
         self._build_ui()
         self.new_project(force=True)
@@ -4343,6 +4438,96 @@ class MangaEditor(QMainWindow):
         self.autosave_timer.timeout.connect(self.auto_save_recovery)
         self.autosave_timer.start()
         QTimer.singleShot(250, self.offer_startup_recovery)
+
+    def _animation_clip(self, path):
+        key = str(path or "")
+        if not key or Path(key).suffix.lower() not in ANIMATION_EXTS:
+            return None
+        if key not in self._animation_clips:
+            # Limit metadata/error cache as well as decoded pixels.
+            if len(self._animation_clips) >= 512:
+                return None
+            try:
+                clip = decode_animation(key, ANIMATION_PIXEL_BUDGET - self._animation_pixels)
+                self._animation_clips[key] = clip
+                if clip is not None:
+                    self._animation_pixels += clip.pixel_count
+            except Exception as exc:
+                self._animation_clips[key] = None
+                self._animation_errors.append(Path(key).name + ": " + str(exc))
+        return self._animation_clips[key]
+
+    def set_animation_time(self, time_ms):
+        """Render the current page at a deterministic playback time, without history."""
+        scene = self.current_scene()
+        animated = 0
+        if scene is None:
+            return animated
+        for item in scene.items():
+            if not item.isVisible() or not isinstance(item, (ImageItem, PanelItem)):
+                continue
+            path = item.source_path if isinstance(item, ImageItem) else item.image_path
+            clip = self._animation_clip(path)
+            if clip is None:
+                continue
+            animated += 1
+            frame = clip.frame_index(time_ms)
+            key = (path, frame)
+            if item._animation_frame_key == key:
+                continue
+            item._animation_frame_key = key
+            item._animation_pixmap = clip.frames[frame]
+            if isinstance(item, ImageItem):
+                item.rebuild_effects()
+            else:
+                item.rebuild_image_effects()
+        return animated
+
+    def _animation_tick(self):
+        if self._animation_started is None or QApplication.activeModalWidget():
+            return
+        self.set_animation_time((time.monotonic() - self._animation_started) * 1000)
+
+    def toggle_animation(self):
+        if self.animation_timer.isActive():
+            self.stop_animation()
+            return
+        self._animation_clips.clear()
+        self._animation_pixels = 0
+        self._animation_errors.clear()
+        if self.set_animation_time(0) == 0:
+            message = "このページに再生できるアニメーションがありません"
+            if self._animation_errors:
+                message += " / " + self._animation_errors[0]
+            self.stop_animation()
+            self.statusBar().showMessage(message, 5000)
+            return
+        self._animation_started = time.monotonic()
+        self.animation_action.setText("アニメ停止")
+        self.animation_timer.start()
+        message = "アニメーション再生中（停止で先頭へ）"
+        if self._animation_errors:
+            message += " / 一部素材を再生できません: " + self._animation_errors[0]
+        self.statusBar().showMessage(message, 5000)
+
+    def stop_animation(self):
+        self.animation_timer.stop()
+        self._animation_started = None
+        if hasattr(self, "animation_action"):
+            self.animation_action.setText("アニメ再生")
+        scene = self.current_scene()
+        if scene is not None:
+            for item in scene.items():
+                if isinstance(item, (ImageItem, PanelItem)) and item._animation_pixmap is not None:
+                    item._animation_pixmap = None
+                    item._animation_frame_key = None
+                    if isinstance(item, ImageItem):
+                        item.rebuild_effects()
+                    else:
+                        item.rebuild_image_effects()
+        self._animation_clips.clear()
+        self._animation_pixels = 0
+        self._animation_errors.clear()
 
     def _load_user_settings(self):
         try:
@@ -4599,7 +4784,7 @@ class MangaEditor(QMainWindow):
             self.statusBar().showMessage(f"素材を{added}件登録しました", 2200)
 
     def register_material_files(self):
-        paths, _ = QFileDialog.getOpenFileNames(self, "素材画像を登録", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp)")
+        paths, _ = QFileDialog.getOpenFileNames(self, "素材画像を登録", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.apng)")
         if paths:
             self.add_material_paths(paths)
 
@@ -4873,6 +5058,8 @@ class MangaEditor(QMainWindow):
 
         add_action("ページ設定", self.open_page_setup)
         add_action("1ページ表示", self.fit_current_page)
+        self.animation_action = add_action("アニメ再生", self.toggle_animation)
+        self.animation_action.setToolTip("GIF/APNG/animated WebP: 現在ページのループ再生。停止で先頭フレーム。")
         add_action("◀ページ", self.prev_page, "Alt+Left")
         add_action("ページ▶", self.next_page, "Alt+Right")
         self.toolbar.addSeparator()
@@ -6800,6 +6987,7 @@ class MangaEditor(QMainWindow):
     def new_project(self, force=False):
         if not force and not self._confirm_unsaved_action("新規作成する"):
             return
+        self.stop_animation()
         self.view.cancel_region_mosaic()
         self.canvas_w = DEFAULT_CANVAS_W
         self.canvas_h = DEFAULT_CANVAS_H
@@ -6962,6 +7150,7 @@ class MangaEditor(QMainWindow):
             self.update_page_info()
             return
 
+        self.stop_animation()
         previous = self.current_page_index
         self.view.cancel_panel_grab()
         self.view.cancel_panel_split()
@@ -7072,12 +7261,12 @@ class MangaEditor(QMainWindow):
         self.statusBar().showMessage("やり直しました", 1500)
 
     def pick_image(self):
-        p, _ = QFileDialog.getOpenFileName(self, "画像を追加", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp)")
+        p, _ = QFileDialog.getOpenFileName(self, "画像を追加", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.apng)")
         if p:
             self.add_image(p)
 
     def add_image(self, path, pos=None, record=True):
-        pix = QPixmap(path)
+        pix = load_image_pixmap(path)
         if pix.isNull():
             QMessageBox.warning(self, "画像", "画像を読み込めませんでした。")
             return None
@@ -7167,7 +7356,7 @@ class MangaEditor(QMainWindow):
         if len(imgs) != 1:
             QMessageBox.information(self, "画像差し替え", "差し替える画像を1つ選択してください。")
             return
-        p, _ = QFileDialog.getOpenFileName(self, "画像を差し替え", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp)")
+        p, _ = QFileDialog.getOpenFileName(self, "画像を差し替え", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.apng)")
         if p and imgs[0].replace_image(p):
             self.record_history()
             self.statusBar().showMessage("位置・倍率・回転・モザイク設定を維持して差し替えました", 3500)
@@ -7175,6 +7364,7 @@ class MangaEditor(QMainWindow):
     def open_panel_detail(self, panel):
         if not isinstance(panel, PanelItem):
             return
+        self.stop_animation()
         dlg = PanelDetailDialog(self, panel)
         dlg.exec()
         self.refresh_layer_list()
@@ -7183,7 +7373,7 @@ class MangaEditor(QMainWindow):
     def assign_image_to_panel(self, panel):
         if not isinstance(panel, PanelItem):
             return
-        p, _ = QFileDialog.getOpenFileName(self, "コマに画像を入れる", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp)")
+        p, _ = QFileDialog.getOpenFileName(self, "コマに画像を入れる", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.apng)")
         if p and panel.set_image(p):
             self.current_scene().clearSelection(); panel.setSelected(True)
             self.record_history()
@@ -7212,6 +7402,8 @@ class MangaEditor(QMainWindow):
         for panel in panels:
             if panel.image_path:
                 panel.image_path = ""
+                panel._animation_pixmap = None
+                panel._animation_frame_key = None
                 panel.original_image_pixmap = QPixmap()
                 panel.image_pixmap = QPixmap()
                 panel.image_effects = []
@@ -9321,7 +9513,7 @@ class MangaEditor(QMainWindow):
             item = None
             if t == "image":
                 p = self._resolve_project_path(d.get("source_path", ""))
-                pix = QPixmap(p)
+                pix = load_image_pixmap(p)
                 if pix.isNull():
                     continue
                 effects = json.loads(json.dumps(d.get("effects", [])))
@@ -9573,6 +9765,7 @@ class MangaEditor(QMainWindow):
         return refs
 
     def load_project_data(self, data, project_path=None, from_recovery=False):
+        self.stop_animation()
         self.view.cancel_region_mosaic()
         self.suspend_history = True
         self.current_page_index = -1
@@ -9693,6 +9886,7 @@ class MangaEditor(QMainWindow):
 
     def _prepare_pages_for_render(self):
         """Sync the live page and rebuild non-current pages without changing Undo history."""
+        self.stop_animation()
         self._sync_page_items(self.current_page_index)
         for index in range(len(self.pages)):
             if index != self.current_page_index:
@@ -9767,6 +9961,7 @@ class MangaEditor(QMainWindow):
             return
         if not p.lower().endswith(".png"):
             p += ".png"
+        self.stop_animation()
         self.render_scene_to_image(scene).save(p)
         self.statusBar().showMessage(f"PNG出力: {p}", 4000)
 
@@ -9834,6 +10029,7 @@ class MangaEditor(QMainWindow):
     def closeEvent(self, event):
         if self._restarting_for_update:
             # handle_update_file() already wrote a fresh recovery checkpoint.
+            self.stop_animation()
             self._closing = True
             event.accept()
             return
@@ -9843,6 +10039,7 @@ class MangaEditor(QMainWindow):
             return
 
         # User explicitly saved or chose to discard.
+        self.stop_animation()
         self.clear_recovery_file()
         self._closing = True
         event.accept()
