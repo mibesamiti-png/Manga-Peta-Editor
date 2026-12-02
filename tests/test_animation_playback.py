@@ -522,6 +522,8 @@ class AnimationPlaybackTests(unittest.TestCase):
         import subprocess
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
+            if os.environ.get("MPE_REQUIRE_FFMPEG") == "1":
+                self.fail("CI must provision FFmpeg for real MP4 acceptance")
             self.skipTest("FFmpeg not installed on this runner")
         self.editor.add_image(str(self.gif), QPointF(100, 100))
         target = self.root / "result.mp4"
