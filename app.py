@@ -284,13 +284,19 @@ def resolve_effect_path(ref):
         return p
     return APP_DIR / p
 
-def composite_effect_overlay(base, overlay_path, settings):
-    """Composite an Effect-folder image onto a PIL base image."""
+def composite_effect_overlay(base, overlay_path, settings, frame=None):
+    """Composite an Effect asset using the shared-clock frame when available."""
     path = resolve_effect_path(overlay_path)
-    if not path.exists():
-        return base
     try:
-        ov = Image.open(path).convert("RGBA")
+        if frame is not None:
+            ov = pixmap_to_pil(frame)
+        else:
+            if not path.is_file():
+                return base
+            with Image.open(path) as source:
+                if getattr(source, "is_animated", False) and source.info.get("default_image"):
+                    source.seek(1)
+                ov = source.convert("RGBA")
     except Exception:
         return base
 
@@ -318,7 +324,7 @@ def composite_effect_overlay(base, overlay_path, settings):
         layer = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
         x = int(round((bw - ov.width) / 2.0))
         y = int(round((bh - ov.height) / 2.0))
-        layer.paste(ov, (x, y), ov)
+        layer.paste(ov, (x, y))  # alpha is applied once by alpha_composite below
         return Image.alpha_composite(base, layer)
 
     # Free mode: preserve the effect image aspect ratio.
@@ -346,7 +352,7 @@ def composite_effect_overlay(base, overlay_path, settings):
     y = int(round((bh - dh) / 2.0 + offset_y))
 
     layer = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
-    layer.paste(ov, (x, y), ov)
+    layer.paste(ov, (x, y))  # alpha is applied once by alpha_composite below
     return Image.alpha_composite(base, layer)
 
 
@@ -530,6 +536,8 @@ class ImageItem(QGraphicsPixmapItem):
         self.original_pixmap = original_pixmap or pixmap
         self._animation_pixmap = None
         self._animation_frame_key = None
+        self._animation_overlay_frames = {}
+        self._animation_overlay_keys = ()
         self.effects = json.loads(json.dumps(effects or []))
         self.effect_uid = uuid.uuid4().hex
         self._resizing = False
@@ -694,6 +702,7 @@ class ImageItem(QGraphicsPixmapItem):
                     pil,
                     effect.get("path", ""),
                     effect,
+                    self._animation_overlay_frames.get(str(resolve_effect_path(effect.get("path", "")))),
                 )
         self.setPixmap(pil_to_pixmap(pil))
 
@@ -1418,6 +1427,8 @@ class PanelItem(QGraphicsRectItem):
         self.original_image_pixmap = load_image_pixmap(self.image_path)
         self._animation_pixmap = None
         self._animation_frame_key = None
+        self._animation_overlay_frames = {}
+        self._animation_overlay_keys = ()
         self.image_pixmap = QPixmap(self.original_image_pixmap)
         self.image_effects = json.loads(json.dumps(image_effects or []))
         self.panel_texts = json.loads(json.dumps(panel_texts or []))
@@ -1726,9 +1737,11 @@ class PanelItem(QGraphicsRectItem):
         overlay_bounds = path.boundingRect()
         for overlay in self.panel_overlays:
             overlay_path = resolve_effect_path(overlay.get("path", ""))
-            if not overlay_path.exists():
-                continue
-            pix = QPixmap(str(overlay_path))
+            pix = self._animation_overlay_frames.get(str(overlay_path))
+            if pix is None:
+                if not overlay_path.is_file():
+                    continue
+                pix = load_image_pixmap(overlay_path)
             if pix.isNull():
                 continue
             painter.save()
@@ -3183,7 +3196,7 @@ class EffectOverlayPreview(QWidget):
         else:
             self.logical_w, self.logical_h = 800.0, 600.0
 
-        self.effect_pixmap = QPixmap(str(resolve_effect_path(dialog.overlay.get("path", ""))))
+        self.effect_pixmap = load_image_pixmap(resolve_effect_path(dialog.overlay.get("path", "")))
         self.drag_mode = None
         self.drag_start = QPointF()
         self.start_offset = QPointF()
@@ -4106,7 +4119,7 @@ class PanelDetailDialog(QDialog):
             item = QListWidgetItem(asset["name"])
             item.setData(Qt.UserRole, asset["path"])
             item.setToolTip(asset["relative"])
-            item.setIcon(QIcon(asset["path"]))
+            item.setIcon(QIcon(load_image_pixmap(asset["path"])))
             self.effect_asset_list.addItem(item)
 
     def apply_effect_asset(self):
@@ -4466,27 +4479,54 @@ class MangaEditor(QMainWindow):
         for item in scene.items():
             if not item.isVisible() or not isinstance(item, (ImageItem, PanelItem)):
                 continue
-            path = item.source_path if isinstance(item, ImageItem) else item.image_path
+            is_image = isinstance(item, ImageItem)
+            path = item.source_path if is_image else item.image_path
             clip = self._animation_clip(path)
-            if clip is None:
+            base_frame = None
+            base_key = None
+            if clip is not None:
+                frame = clip.frame_index(time_ms)
+                base_key = (path, frame)
+                base_frame = clip.frames[frame]
+
+            overlays = (e for e in item.effects if e.get("type") == "overlay") if is_image else item.panel_overlays
+            overlay_frames = {}
+            overlay_keys = []
+            for effect in overlays:
+                ref = effect.get("path", "")
+                if not ref:
+                    continue
+                overlay_path = str(resolve_effect_path(ref))
+                overlay_clip = self._animation_clip(overlay_path)
+                if overlay_clip is not None:
+                    index = overlay_clip.frame_index(time_ms)
+                    overlay_frames[overlay_path] = overlay_clip.frames[index]
+                    overlay_keys.append((overlay_path, index))
+            overlay_keys = tuple(overlay_keys)
+            if clip is not None or overlay_frames:
+                # Count animated items, not assets (one item may use many).
+                animated += 1
+            base_changed = item._animation_frame_key != base_key
+            overlay_changed = item._animation_overlay_keys != overlay_keys
+            if not base_changed and not overlay_changed:
                 continue
-            animated += 1
-            frame = clip.frame_index(time_ms)
-            key = (path, frame)
-            if item._animation_frame_key == key:
-                continue
-            item._animation_frame_key = key
-            item._animation_pixmap = clip.frames[frame]
-            if isinstance(item, ImageItem):
+            item._animation_frame_key = base_key
+            item._animation_pixmap = base_frame
+            item._animation_overlay_keys = overlay_keys
+            item._animation_overlay_frames = overlay_frames
+            if is_image:
                 item.rebuild_effects()
-            else:
+            elif base_changed:
                 item.rebuild_image_effects()
+            else:
+                item.update()
         return animated
 
     def _animation_tick(self):
         if self._animation_started is None or QApplication.activeModalWidget():
             return
-        self.set_animation_time((time.monotonic() - self._animation_started) * 1000)
+        if not self.set_animation_time((time.monotonic() - self._animation_started) * 1000):
+            self.stop_animation()
 
     def toggle_animation(self):
         if self.animation_timer.isActive():
@@ -4518,13 +4558,19 @@ class MangaEditor(QMainWindow):
         scene = self.current_scene()
         if scene is not None:
             for item in scene.items():
-                if isinstance(item, (ImageItem, PanelItem)) and item._animation_pixmap is not None:
-                    item._animation_pixmap = None
-                    item._animation_frame_key = None
-                    if isinstance(item, ImageItem):
-                        item.rebuild_effects()
-                    else:
-                        item.rebuild_image_effects()
+                if not isinstance(item, (ImageItem, PanelItem)):
+                    continue
+                if item._animation_pixmap is None and not item._animation_overlay_frames:
+                    continue
+                item._animation_pixmap = None
+                item._animation_frame_key = None
+                item._animation_overlay_frames = {}
+                item._animation_overlay_keys = ()
+                if isinstance(item, ImageItem):
+                    item.rebuild_effects()
+                else:
+                    item.rebuild_image_effects()
+                    item.update()
         self._animation_clips.clear()
         self._animation_pixels = 0
         self._animation_errors.clear()
@@ -5059,7 +5105,7 @@ class MangaEditor(QMainWindow):
         add_action("ページ設定", self.open_page_setup)
         add_action("1ページ表示", self.fit_current_page)
         self.animation_action = add_action("アニメ再生", self.toggle_animation)
-        self.animation_action.setToolTip("GIF/APNG/animated WebP: 現在ページのループ再生。停止で先頭フレーム。")
+        self.animation_action.setToolTip("GIF/APNG/animated WebP・動くEffect: 現在ページのループ再生。停止で先頭フレーム。")
         add_action("◀ページ", self.prev_page, "Alt+Left")
         add_action("ページ▶", self.next_page, "Alt+Right")
         self.toolbar.addSeparator()
@@ -6061,7 +6107,7 @@ class MangaEditor(QMainWindow):
             item = QListWidgetItem(asset["name"])
             item.setData(Qt.UserRole, asset["path"])
             item.setToolTip(asset["relative"])
-            item.setIcon(QIcon(asset["path"]))
+            item.setIcon(QIcon(load_image_pixmap(asset["path"])))
             self.effect_asset_list.addItem(item)
 
     def open_effect_folder(self):
@@ -9333,6 +9379,9 @@ class MangaEditor(QMainWindow):
         if not mapping:
             return
 
+        # Asset bundling changes the runtime paths. Release old frame refs
+        # before rebinding so preview cannot double-cache identical files.
+        self.stop_animation()
         for page in self.pages:
             # 1) Live QGraphicsItems.
             for item in page["scene"].items():
