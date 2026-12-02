@@ -115,7 +115,7 @@ class GUIQTest(unittest.TestCase):
             self.assertTrue(image.save(str(destination / name)))
 
     def test_small_window_scroll_reaches_panel_effect_and_page_controls(self):
-        panel = self.add_panel()
+        panel_uid = self.add_panel().effect_uid
         self.editor.add_page()
         editor = self.editor
 
@@ -172,6 +172,9 @@ class GUIQTest(unittest.TestCase):
                 QTest.mouseClick(editor.page_list.viewport(), Qt.LeftButton, Qt.NoModifier, p)
                 QApplication.processEvents()
                 self.assertEqual(editor.current_page_index, 0)
+                # Page switching deliberately rebuilds the scene. Use the live
+                # panel rather than retaining a deleted Qt object wrapper.
+                panel = next(p for p in self.panels() if p.effect_uid == panel_uid)
                 editor.fit_current_page()
                 self.click_panel()
                 self.assertTrue(panel.isSelected())
