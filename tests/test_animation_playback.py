@@ -167,5 +167,129 @@ class AnimationPlaybackTests(unittest.TestCase):
         self.assertFalse(self.editor.animation_timer.isActive())
 
 
+    def make_overlay(self, name="overlay.apng"):
+        # Optional poster is NOT part of the animated overlay.
+        poster = Image.new("RGBA", (32, 32), (255, 255, 0, 255))
+        first = Image.new("RGBA", (32, 32), (240, 20, 20, 128))
+        second = Image.new("RGBA", (32, 32), (20, 30, 240, 128))
+        path = self.root / name
+        poster.save(path, format="PNG", save_all=True, default_image=True,
+                    append_images=[first, second], duration=[50, 150],
+                    loop=0, disposal=[0, 0], blend=[0, 0])
+        return path
+
+    def test_animated_effect_on_static_image_and_concave_panel(self):
+        white = self.root / "white.png"
+        Image.new("RGBA", (32, 32), "white").save(white)
+        overlay = self.make_overlay()
+        item = self.editor.add_image(str(white), QPointF(10, 10))
+        self.assertTrue(item.add_overlay_effect(str(overlay)))
+        panel = app.PanelItem(QRectF(0, 0, 180, 180), str(white),
+                              custom_points=[[0, 0], [180, 0], [180, 180],
+                                             [90, 90], [0, 180]])
+        panel.setPos(60, 80)
+        self.editor.current_scene().addItem(panel)
+        self.assertTrue(panel.add_panel_overlay(str(overlay)))
+        self.editor.record_history()
+        before = json.loads(json.dumps(self.editor.project_data()))
+        history = self.editor.pages[0]["history_index"]
+        # The APNG poster is yellow; the first animation frame is red.
+        first = item.pixmap().toImage().pixelColor(12, 12)
+        self.assertGreater(first.red(), first.blue() + 70)
+        self.assertEqual(self.editor.set_animation_time(80), 2)
+        second = item.pixmap().toImage().pixelColor(12, 12)
+        self.assertGreater(second.blue(), second.red() + 70)
+        self.assertTrue(125 <= second.red() <= 145)
+        self.assertEqual(self.editor._animation_pixels, 2048)
+        rendered = self.editor.render_scene_to_image(self.editor.current_scene())
+        inside = rendered.pixelColor(100, 110)
+        outside = rendered.pixelColor(150, 240)
+        self.assertGreater(inside.blue(), inside.red() + 70)
+        self.assertEqual(outside.getRgb(), (255, 255, 255, 255))
+        self.assertEqual(self.editor.project_data(), before)
+        self.assertEqual(self.editor.pages[0]["history_index"], history)
+        self.editor.stop_animation()
+        self.assertEqual(item.pixmap().toImage().pixelColor(12, 12), first)
+        self.assertEqual(panel._animation_overlay_frames, {})
+        self.assertEqual(self.editor._animation_pixels, 0)
+
+    def test_mixed_base_overlay_clocks_and_static_overlay(self):
+        item = self.editor.add_image(str(self.gif))
+        overlay = self.make_overlay()
+        static = self.root / "transparent.png"
+        Image.new("RGBA", (32, 32), (0, 0, 0, 0)).save(static)
+        self.assertTrue(item.add_overlay_effect(str(static)))
+        self.assertTrue(item.add_overlay_effect(str(overlay)))
+        # Different clip durations must be sampled independently at the
+        # same timeline time: 240ms => blue base + red overlay.
+        self.assertEqual(self.editor.set_animation_time(240), 1)
+        self.assertEqual(item._animation_frame_key[1], 1)
+        self.assertEqual(item._animation_overlay_keys[0][1], 0)
+        mixed = item.pixmap().toImage().pixelColor(12, 12)
+        self.assertTrue(120 <= mixed.red() <= 140)
+        self.assertTrue(120 <= mixed.blue() <= 140)
+        self.assertEqual(self.editor._animation_pixels, 4096)
+        item.restore_original()
+        self.assertEqual(self.editor.set_animation_time(240), 1)
+        self.assert_blue(item.pixmap())
+        self.assertFalse(item._animation_overlay_frames)
+
+    def test_animated_effect_browser_save_reload_and_undo(self):
+        effect_dir = self.root / "Effect"
+        effect_dir.mkdir()
+        overlay = self.make_overlay("Effect/animated.apng")
+        white = self.root / "white.png"
+        Image.new("RGBA", (32, 32), "white").save(white)
+        with patch.object(app, "APP_DIR", self.root), patch.object(app, "EFFECT_DIR", effect_dir):
+            item = self.editor.add_image(str(white))
+            self.editor.refresh_effect_asset_browser()
+            self.assertEqual(self.editor.effect_asset_list.count(), 1)
+            self.editor.effect_asset_list.setCurrentRow(0)
+            self.editor.apply_selected_effect_asset()
+            self.assertEqual(len(item.effects), 1)
+            self.assertEqual(item.effects[0]["path"], "Effect/animated.apng")
+            self.editor.animation_action.trigger()
+            self.assertTrue(self.editor.animation_timer.isActive())
+            self.editor.set_animation_time(80)
+            self.editor.effect_undo()
+            self.assertEqual(len(item.effects), 0)
+            self.editor._animation_tick()
+            self.assertFalse(self.editor.animation_timer.isActive())
+            self.editor.effect_redo()
+            self.assertEqual(len(item.effects), 1)
+            target = self.root / "movie.mpe.json"
+            self.editor.set_animation_time(80)
+            self.assertTrue(self.editor._save_project_to(target))
+            self.assertEqual(self.editor._animation_pixels, 0)
+            self.assertFalse(self.editor.animation_timer.isActive())
+            data = json.loads(target.read_text(encoding="utf-8"))
+            original_bytes = overlay.read_bytes()
+            overlay.unlink()
+            self.editor.load_project_data(data, project_path=str(target))
+            restored = next(i for i in self.editor.current_scene().items()
+                            if isinstance(i, app.ImageItem))
+            path = Path(restored.effects[0]["path"])
+            self.assertEqual(path.read_bytes(), original_bytes)
+            self.assertEqual(self.editor.set_animation_time(80), 1)
+            color = restored.pixmap().toImage().pixelColor(12, 12)
+            self.assertGreater(color.blue(), color.red() + 70)
+
+    def test_overlay_alpha_in_free_and_rotated_fit_modes(self):
+        overlay = self.make_overlay()
+        clip = app.decode_animation(overlay)
+        base = Image.new("RGBA", (32, 32), "white")
+        for settings in ({"mode": "free", "opacity": 0.5},
+                         {"mode": "fit", "rotation": 90, "opacity": 0.5}):
+            with self.subTest(settings=settings):
+                result = app.composite_effect_overlay(base, str(overlay), settings,
+                                                      clip.frames[1])
+                r, g, b, a = result.getpixel((16, 16))
+                # 128 alpha * 0.5 opacity must be applied exactly once.
+                self.assertTrue(193 <= r <= 201)
+                self.assertTrue(195 <= g <= 205)
+                self.assertGreater(b, 245)
+                self.assertEqual(a, 255)
+
+
 if __name__ == "__main__":
     unittest.main()
