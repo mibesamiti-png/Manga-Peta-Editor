@@ -3,6 +3,7 @@
 This is a Windows offscreen/virtual GUI interaction suite, not a human check on
 the user's actual PC. The update test alters only a temporary app.py copy.
 """
+import json
 import os
 import shutil
 import tempfile
@@ -281,6 +282,8 @@ class GUIQTest(unittest.TestCase):
         target.write_text(original_source, encoding="utf-8")
         update = self.root / "failed_update_source.py"
         update.write_text(original_source + "\n# synthetic failed-update candidate\n", encoding="utf-8")
+        previous_checkpoint = b'{"recovery":true,"prior":"checkpoint"}'
+        self.editor.recovery_path.write_bytes(previous_checkpoint)
         scheduled = []
         with patch.object(app, "__file__", str(target)), patch.object(
             Path, "write_text", side_effect=OSError("synthetic disk full")
@@ -294,7 +297,7 @@ class GUIQTest(unittest.TestCase):
         self.assertFalse((sandbox / "update_backups").exists())
         self.assertFalse((sandbox / ".app_update_pending.py").exists())
         self.assertFalse(scheduled)
-        self.assertFalse(self.editor.recovery_path.exists())
+        self.assertEqual(self.editor.recovery_path.read_bytes(), previous_checkpoint)
 
     def test_unsaved_update_writes_recovery_before_isolated_replace(self):
         self.add_panel(image=False)
@@ -312,7 +315,7 @@ class GUIQTest(unittest.TestCase):
         ):
             self.assertTrue(self.editor.handle_update_file(str(update)))
         self.assertTrue(self.editor.recovery_path.is_file())
-        data = __import__("json").loads(self.editor.recovery_path.read_text(encoding="utf-8"))
+        data = json.loads(self.editor.recovery_path.read_text(encoding="utf-8"))
         self.assertTrue(data["recovery"])
         self.assertEqual(len(data["pages"][0]["items"]), 1)
         self.assertIn("synthetic safe-update candidate", target.read_text(encoding="utf-8"))
