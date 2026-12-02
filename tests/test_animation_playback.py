@@ -309,13 +309,13 @@ class AnimationPlaybackTests(unittest.TestCase):
         self.assertTrue(self.editor.animation_timer.isActive())
         self.assertEqual(self.editor.animation_play_button.text(), "一時停止")
         # Advance the clock deterministically, rather than relying on scheduler speed.
-        self.editor._animation_started = app.time.monotonic() - 0.22
-        self.editor._animation_tick()
-        QTest.mouseClick(self.editor.animation_play_button, app.Qt.LeftButton)
+        self.editor._animation_started = 100.0
+        with patch.object(app.time, "monotonic", return_value=100.25):
+            self.editor._animation_tick()
+            QTest.mouseClick(self.editor.animation_play_button, app.Qt.LeftButton)
         self.assertFalse(self.editor.animation_timer.isActive())
         paused = slider.value()
-        self.assertGreaterEqual(paused, 220)
-        self.assertLess(paused, 400)
+        self.assertEqual(paused, 250)
         QTest.qWait(40)
         self.assertEqual(slider.value(), paused)
         self.assert_blue(item.pixmap())
