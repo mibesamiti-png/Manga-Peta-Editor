@@ -4525,7 +4525,8 @@ class MangaEditor(QMainWindow):
     def _animation_tick(self):
         if self._animation_started is None or QApplication.activeModalWidget():
             return
-        self.set_animation_time((time.monotonic() - self._animation_started) * 1000)
+        if not self.set_animation_time((time.monotonic() - self._animation_started) * 1000):
+            self.stop_animation()
 
     def toggle_animation(self):
         if self.animation_timer.isActive():
@@ -4569,6 +4570,7 @@ class MangaEditor(QMainWindow):
                     item.rebuild_effects()
                 else:
                     item.rebuild_image_effects()
+                    item.update()
         self._animation_clips.clear()
         self._animation_pixels = 0
         self._animation_errors.clear()
@@ -9377,6 +9379,9 @@ class MangaEditor(QMainWindow):
         if not mapping:
             return
 
+        # Asset bundling changes the runtime paths. Release old frame refs
+        # before rebinding so preview cannot double-cache identical files.
+        self.stop_animation()
         for page in self.pages:
             # 1) Live QGraphicsItems.
             for item in page["scene"].items():
