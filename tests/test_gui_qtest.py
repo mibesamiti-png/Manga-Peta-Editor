@@ -271,5 +271,80 @@ class GUIQTest(unittest.TestCase):
         # subprocess.Popen and QApplication.quit are deliberately NOT invoked.
 
 
+    def test_unsaved_update_refuses_restart_when_recovery_write_fails(self):
+        self.add_panel(image=False)
+        self.assertTrue(self.editor._has_unsaved_changes())
+        sandbox = self.root / "failed_update_install"
+        sandbox.mkdir()
+        target = sandbox / "app.py"
+        original_source = Path(app.__file__).read_text(encoding="utf-8")
+        target.write_text(original_source, encoding="utf-8")
+        update = self.root / "failed_update_source.py"
+        update.write_text(original_source + "\n# synthetic failed-update candidate\n", encoding="utf-8")
+        scheduled = []
+        with patch.object(app, "__file__", str(target)), patch.object(
+            Path, "write_text", side_effect=OSError("synthetic disk full")
+        ), patch.object(app.QMessageBox, "critical") as critical, patch.object(
+            app, "QTimer", SimpleNamespace(singleShot=lambda *args: scheduled.append(args))
+        ):
+            self.assertFalse(self.editor.handle_update_file(str(update)))
+            critical.assert_called_once()
+            self.assertIn("復旧データ", str(critical.call_args))
+        self.assertEqual(target.read_text(encoding="utf-8"), original_source)
+        self.assertFalse((sandbox / "update_backups").exists())
+        self.assertFalse((sandbox / ".app_update_pending.py").exists())
+        self.assertFalse(scheduled)
+        self.assertFalse(self.editor.recovery_path.exists())
+
+    def test_unsaved_update_writes_recovery_before_isolated_replace(self):
+        self.add_panel(image=False)
+        self.assertTrue(self.editor._has_unsaved_changes())
+        sandbox = self.root / "successful_update_install"
+        sandbox.mkdir()
+        target = sandbox / "app.py"
+        original_source = Path(app.__file__).read_text(encoding="utf-8")
+        target.write_text(original_source, encoding="utf-8")
+        update = self.root / "successful_update_source.py"
+        update.write_text(original_source + "\n# synthetic safe-update candidate\n", encoding="utf-8")
+        scheduled = []
+        with patch.object(app, "__file__", str(target)), patch.object(
+            app, "QTimer", SimpleNamespace(singleShot=lambda *args: scheduled.append(args))
+        ):
+            self.assertTrue(self.editor.handle_update_file(str(update)))
+        self.assertTrue(self.editor.recovery_path.is_file())
+        data = __import__("json").loads(self.editor.recovery_path.read_text(encoding="utf-8"))
+        self.assertTrue(data["recovery"])
+        self.assertEqual(len(data["pages"][0]["items"]), 1)
+        self.assertIn("synthetic safe-update candidate", target.read_text(encoding="utf-8"))
+        self.assertEqual(len(list((sandbox / "update_backups").glob("app_*.py"))), 1)
+        self.assertTrue(any(args[0] == 350 for args in scheduled))
+        # No subprocess is started: only the timer was scheduled.
+
+    def test_two_updates_in_same_second_keep_both_backups(self):
+        sandbox = self.root / "repeated_update_install"
+        sandbox.mkdir()
+        target = sandbox / "app.py"
+        original_source = Path(app.__file__).read_text(encoding="utf-8")
+        target.write_text(original_source, encoding="utf-8")
+        update = self.root / "repeat_update_source.py"
+        updated_source = original_source + "\n# synthetic repeat-update candidate\n"
+        update.write_text(updated_source, encoding="utf-8")
+        scheduled = []
+        with patch.object(app, "__file__", str(target)), patch.object(
+            app, "QTimer", SimpleNamespace(singleShot=lambda *args: scheduled.append(args))
+        ), patch.object(app.time, "strftime", return_value="20261202_120000"):
+            self.assertTrue(self.editor.handle_update_file(str(update)))
+            self.assertTrue(self.editor.handle_update_file(str(update)))
+        backups = list((sandbox / "update_backups").glob("app_*.py"))
+        self.assertEqual(len(backups), 2)
+        self.assertNotEqual(backups[0].name, backups[1].name)
+        self.assertEqual(
+            {p.read_text(encoding="utf-8") for p in backups},
+            {original_source, updated_source},
+        )
+        self.assertEqual(target.read_text(encoding="utf-8"), updated_source)
+        self.assertEqual(len(scheduled), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
