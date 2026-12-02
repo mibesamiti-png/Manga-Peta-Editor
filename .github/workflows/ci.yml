@@ -20,6 +20,18 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
 
+      - name: Provision FFmpeg for MP4 acceptance (CI only)
+        shell: pwsh
+        run: |
+          python -m pip install imageio-ffmpeg==0.6.0
+          $bin = Join-Path $env:RUNNER_TEMP "mpe-ffmpeg"
+          New-Item -ItemType Directory -Force -Path $bin | Out-Null
+          $source = (python -c "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())").Trim()
+          Copy-Item -LiteralPath $source -Destination (Join-Path $bin "ffmpeg.exe")
+          & (Join-Path $bin "ffmpeg.exe") -version
+          if ($LASTEXITCODE -ne 0) { throw "FFmpeg unavailable" }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
       - name: Compile
         run: python -m py_compile app.py
 
@@ -28,6 +40,7 @@ jobs:
       - name: GUI interaction and regression tests (synthetic/offscreen)
         env:
           QT_QPA_PLATFORM: offscreen
+          MPE_REQUIRE_FFMPEG: "1"
           MPE_GUI_QA_OUTPUT: gui-qa-artifacts
           PYTHONUNBUFFERED: "1"
         run: python -m unittest discover -v -s tests -p "test_*.py"
