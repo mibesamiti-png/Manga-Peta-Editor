@@ -344,10 +344,13 @@ class AnimationPlaybackTests(unittest.TestCase):
         self.editor.toggle_animation()
         self.assertEqual(self.editor.animation_slider.value(), 0)
         self.assert_red(item.pixmap())
-        self.editor._animation_started = app.time.monotonic() - 0.65
-        self.editor._animation_tick()
-        self.assertGreaterEqual(self.editor.animation_slider.value(), 150)
-        self.assertLess(self.editor.animation_slider.value(), 300)
+        # Use binary-exact clock values to avoid float truncation at a
+        # millisecond boundary. 750 ms wraps to 250 ms in a 500 ms range.
+        self.editor._animation_started = 100.0
+        with patch.object(app.time, "monotonic", return_value=100.75):
+            self.editor._animation_tick()
+        self.assertEqual(self.editor.animation_slider.value(), 250)
+        self.editor._animation_started = app.time.monotonic() - 0.25
         self.assert_blue(item.pixmap())
         self.editor.animation_duration_spin.setValue(0.1)
         self.assertFalse(self.editor.animation_timer.isActive())
@@ -390,6 +393,8 @@ class AnimationPlaybackTests(unittest.TestCase):
 
     def test_timeline_small_window_controls_reachable(self):
         self.editor.show()
+        # Finish the queued startup fit before testing a requested size.
+        QTest.qWait(30)
         self.editor.resize(900, 560)
         QApplication.processEvents()
         self.assertEqual((self.editor.width(), self.editor.height()), (900, 560))
