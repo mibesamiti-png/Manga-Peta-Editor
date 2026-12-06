@@ -347,6 +347,18 @@ class PanelLayerTests(unittest.TestCase):
             self.assertFalse(detail.layer_remove_btn.isEnabled())
             self.assertFalse(detail.layer_transform_btn.isEnabled())
             self.assertFalse(detail.layer_clear_btn.isEnabled())
+            self.assertNotIn(r"\n",detail.status.text())
+            self.assertIn("\n",detail.status.text())
+            detail._effect_assets=[{"category":"synthetic","name":"green.png",
+                                   "path":str(self.green),"relative":"green.png"}]
+            detail.effect_category.clear()
+            detail.effect_category.addItem("synthetic")
+            detail.populate_effect_assets()
+            self.assertFalse(detail.effect_asset_apply_btn.isEnabled())
+            detail.effect_asset_list.setCurrentRow(0)
+            self.assertTrue(detail.effect_asset_apply_btn.isEnabled())
+            detail.effect_asset_list.clearSelection()
+            self.assertFalse(detail.effect_asset_apply_btn.isEnabled())
             with patch.object(app.QFileDialog,"getOpenFileNames",
                               return_value=([str(self.red),str(self.source)],"Images")):
                 detail.layer_add_btn.click()
