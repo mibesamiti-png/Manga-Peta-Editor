@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QMainWindow, QMessageBox, QPushButton, QSpinBox,
     QToolBar, QVBoxLayout, QWidget, QFontComboBox, QStackedWidget, QColorDialog, QListWidgetItem,
     QDialog, QScrollArea, QGroupBox, QMenu, QDialogButtonBox, QStyleOptionGraphicsItem, QPlainTextEdit,
-    QTabWidget, QTabBar, QToolButton, QSplitter, QSlider, QProgressDialog
+    QTabWidget, QTabBar, QToolButton, QSplitter, QSlider, QProgressDialog, QStyle
 )
 
 # Keep these geometry helpers inline. The existing .py drag/drop updater
@@ -251,7 +251,7 @@ def split_polygon_chord(points, index_a, index_b, gap=0.0,
     return inset
 
 
-APP_VERSION = "1.9.0-debug"
+APP_VERSION = "1.9.1-debug"
 DEFAULT_CANVAS_W = 1200
 DEFAULT_CANVAS_H = 1697
 # Backward-compatible defaults; runtime uses editor.canvas_w / editor.canvas_h.
@@ -4476,8 +4476,8 @@ class PanelLayerSettingsDialog(QDialog):
         self.motion_period_spin.setDecimals(2)
         self.motion_period_spin.setSuffix(" 秒")
         self.motion_period_spin.setValue(settings["motion_period_ms"]/1000)
-        motion_form.addRow("強さ（コマ高さ比）", self.motion_strength_spin)
-        motion_form.addRow("周期", self.motion_period_spin)
+        motion_form.addRow("揺れ幅", self.motion_strength_spin)
+        motion_form.addRow("1往復の時間", self.motion_period_spin)
         root.addWidget(self.motion_box)
         self.motion_combo.currentIndexChanged.connect(
             lambda *_: self.motion_box.setVisible(self.motion_combo.currentData() != "none"))
@@ -4500,7 +4500,7 @@ class PanelLayerSettingsDialog(QDialog):
         self.end_check.toggled.connect(self.end_spin.setEnabled)
         timing.addRow("開始", self.start_spin)
         timing.addRow(self.end_check)
-        timing.addRow("終了（この時刻を含まない）", self.end_spin)
+        timing.addRow("終了", self.end_spin)
         root.addWidget(self.timing_box)
         self.animation_box = QGroupBox("アニメーション素材")
         animation = QFormLayout(self.animation_box)
@@ -4581,7 +4581,8 @@ class PanelDetailDialog(QDialog):
         self.preview = PanelDetailPreview(self)
         preview_column = QVBoxLayout()
         preview_column.addWidget(self.preview, 1)
-        self.detail_play_button = QPushButton("動きを確認")
+        self.detail_play_button = QPushButton("コマを再生")
+        self.detail_play_button.setIcon(self.style().standardIcon(QStyle.SP_MediaPlay))
         self.detail_play_button.setAutoDefault(False)
         self.detail_play_button.clicked.connect(self.toggle_detail_preview)
         preview_column.addWidget(self.detail_play_button)
@@ -4653,8 +4654,10 @@ class PanelDetailDialog(QDialog):
         self.local_effect_redo_btn.clicked.connect(self.local_effect_redo)
         local_history_row.addWidget(self.local_effect_undo_btn)
         local_history_row.addWidget(self.local_effect_redo_btn)
-        effect_lay.addLayout(local_history_row)
+        lay.insertLayout(1, local_history_row)
 
+        correction_tab = QWidget()
+        correction_lay = QVBoxLayout(correction_tab)
         for defs in [
             [("白黒","grayscale"),("セピア","sepia"),("ぼかし","blur"),("シャープ","sharpen")],
             [("明るく","brightness_up"),("暗く","brightness_down"),("コントラスト+","contrast_up"),("全解除","reset")],
@@ -4664,9 +4667,43 @@ class PanelDetailDialog(QDialog):
                 b = QPushButton(label)
                 b.clicked.connect(lambda checked=False, k=key: self.apply_effect(k))
                 row.addWidget(b)
-            effect_lay.addLayout(row)
+            correction_lay.addLayout(row)
+        correction_lay.addStretch(1)
 
-        effect_lay.addWidget(QLabel("Effectフォルダの画像エフェクト"))
+        effect_lay.addWidget(QLabel("コマ内レイヤー（背面 → 前面）"))
+        self.applied_overlay_list = QListWidget()
+        self.applied_overlay_list.setIconSize(QSize(40,40))
+        self.applied_overlay_list.itemDoubleClicked.connect(lambda _item: self.edit_applied_overlay())
+        effect_lay.addWidget(self.applied_overlay_list, 2)
+        layer_row = QHBoxLayout()
+        self.layer_add_btn = QPushButton("画像追加…")
+        self.layer_add_btn.clicked.connect(self.add_layer_file)
+        self.layer_up_btn = QPushButton("背面へ ↑")
+        self.layer_up_btn.clicked.connect(lambda: self.move_selected_layer(-1))
+        self.layer_down_btn = QPushButton("前面へ ↓")
+        self.layer_down_btn.clicked.connect(lambda: self.move_selected_layer(1))
+        self.layer_settings_btn = QPushButton("動き・設定…")
+        self.layer_settings_btn.clicked.connect(self.edit_selected_layer_settings)
+        for btn in (self.layer_add_btn,self.layer_up_btn,self.layer_down_btn):
+            layer_row.addWidget(btn)
+        effect_lay.addLayout(layer_row)
+        self.applied_overlay_list.currentRowChanged.connect(self.update_layer_buttons)
+
+        applied_btns = QHBoxLayout()
+        self.layer_transform_btn = edit_overlay = QPushButton("位置・変形…")
+        edit_overlay.clicked.connect(self.edit_applied_overlay)
+        self.layer_remove_btn = remove_overlay = QPushButton("削除")
+        remove_overlay.clicked.connect(self.remove_applied_overlay)
+        applied_btns.addWidget(edit_overlay)
+        applied_btns.addWidget(self.layer_settings_btn)
+        applied_btns.addWidget(remove_overlay)
+        effect_lay.addLayout(applied_btns)
+
+        self.layer_clear_btn = clear_overlay = QPushButton("レイヤーをすべて削除")
+        clear_overlay.clicked.connect(self.clear_effect_assets)
+        effect_lay.addWidget(clear_overlay)
+
+        effect_lay.addWidget(QLabel("Effect素材ライブラリ"))
         effect_asset_row = QHBoxLayout()
         self.effect_category = QComboBox()
         effect_reload = QPushButton("再読込")
@@ -4680,42 +4717,15 @@ class PanelDetailDialog(QDialog):
         self.effect_asset_list.itemDoubleClicked.connect(lambda _item: self.apply_effect_asset())
         effect_lay.addWidget(self.effect_asset_list, 1)
 
-        effect_apply = QPushButton("選択エフェクト素材をコマへ")
-        effect_apply.clicked.connect(self.apply_effect_asset)
-        effect_lay.addWidget(effect_apply)
+        self.effect_asset_apply_btn = QPushButton("選択した素材を追加")
+        self.effect_asset_apply_btn.clicked.connect(self.apply_effect_asset)
+        self.effect_asset_apply_btn.setEnabled(False)
+        self.effect_asset_list.itemSelectionChanged.connect(self.update_effect_asset_apply)
+        effect_lay.addWidget(self.effect_asset_apply_btn)
 
-        effect_lay.addWidget(QLabel("コマ内レイヤー（下から上の順）"))
-        self.applied_overlay_list = QListWidget()
-        self.applied_overlay_list.itemDoubleClicked.connect(lambda _item: self.edit_applied_overlay())
-        effect_lay.addWidget(self.applied_overlay_list, 1)
-        layer_row = QHBoxLayout()
-        self.layer_add_btn = QPushButton("画像追加…")
-        self.layer_add_btn.clicked.connect(self.add_layer_file)
-        self.layer_up_btn = QPushButton("↑")
-        self.layer_up_btn.clicked.connect(lambda: self.move_selected_layer(-1))
-        self.layer_down_btn = QPushButton("↓")
-        self.layer_down_btn.clicked.connect(lambda: self.move_selected_layer(1))
-        self.layer_settings_btn = QPushButton("設定…")
-        self.layer_settings_btn.clicked.connect(self.edit_selected_layer_settings)
-        for btn in (self.layer_add_btn,self.layer_up_btn,self.layer_down_btn,self.layer_settings_btn):
-            layer_row.addWidget(btn)
-        effect_lay.addLayout(layer_row)
-        self.applied_overlay_list.currentRowChanged.connect(self.update_layer_buttons)
-
-        applied_btns = QHBoxLayout()
-        edit_overlay = QPushButton("位置・変形…")
-        edit_overlay.clicked.connect(self.edit_applied_overlay)
-        remove_overlay = QPushButton("選択解除")
-        remove_overlay.clicked.connect(self.remove_applied_overlay)
-        applied_btns.addWidget(edit_overlay)
-        applied_btns.addWidget(remove_overlay)
-        effect_lay.addLayout(applied_btns)
-
-        clear_overlay = QPushButton("素材エフェクトを全解除")
-        clear_overlay.clicked.connect(self.clear_effect_assets)
-        effect_lay.addWidget(clear_overlay)
         self.effect_category.currentIndexChanged.connect(self.populate_effect_assets)
-        self.detail_tabs.addTab(effect_tab, "レイヤー / Effect")
+        self.detail_tabs.addTab(effect_tab, "レイヤー・動き")
+        self.detail_tabs.addTab(correction_tab, "画像補正")
 
         # コマ内文字は一旦廃止。旧データは互換性のため内部保持のみ。
 
@@ -4926,12 +4936,16 @@ class PanelDetailDialog(QDialog):
             item.setToolTip(asset["relative"])
             item.setIcon(QIcon(load_image_pixmap(asset["path"])))
             self.effect_asset_list.addItem(item)
+        self.update_effect_asset_apply()
+
+    def update_effect_asset_apply(self):
+        self.effect_asset_apply_btn.setEnabled(bool(self.effect_asset_list.selectedItems()))
 
     def apply_effect_asset(self):
-        item = self.effect_asset_list.currentItem()
-        if not item:
+        selected = self.effect_asset_list.selectedItems()
+        if not selected:
             return
-        path = item.data(Qt.UserRole)
+        path = selected[0].data(Qt.UserRole)
         if self.working_panel.add_panel_overlay(path):
             self.refresh_applied_overlays()
             self.applied_overlay_list.setCurrentRow(
@@ -4946,13 +4960,26 @@ class PanelDetailDialog(QDialog):
         self.applied_overlay_list.blockSignals(True)
         try:
             self.applied_overlay_list.clear()
+            icons = {}
+            animated_sources = {}
             for idx, overlay in enumerate(self.working_panel.panel_overlays):
                 path = resolve_effect_path(overlay.get("path", ""))
                 settings = panel_layer_settings(overlay)
                 mode = "全面" if settings["mode"] == "fit" else "自由"
                 name = settings["name"] or path.name or overlay.get("path","")
                 state = "" if settings["visible"] else "[非表示] "
-                self.applied_overlay_list.addItem(f"{idx+1}. {state}[{mode}] {name}")
+                key = str(path)
+                if key not in icons:
+                    pix = load_image_pixmap(path)
+                    icons[key] = QIcon(pix.scaled(40,40,Qt.KeepAspectRatio,Qt.SmoothTransformation)) if not pix.isNull() else QIcon()
+                    animated_sources[key] = is_animated_layer_source(key)
+                tags = [mode]
+                if animated_sources[key]:
+                    tags.append("アニメ素材")
+                if settings["motion"] == "bob":
+                    tags.append("上下揺れ")
+                item = QListWidgetItem(icons[key], f"{idx+1}. {state}{name}\n{' / '.join(tags)}")
+                self.applied_overlay_list.addItem(item)
             self.applied_overlay_list.setCurrentRow(min(max(0,row),self.applied_overlay_list.count()-1))
         finally:
             self.applied_overlay_list.blockSignals(False)
@@ -4964,6 +4991,9 @@ class PanelDetailDialog(QDialog):
         self.layer_up_btn.setEnabled(0 < row < count)
         self.layer_down_btn.setEnabled(0 <= row < count-1)
         self.layer_settings_btn.setEnabled(0 <= row < count)
+        self.layer_transform_btn.setEnabled(0 <= row < count)
+        self.layer_remove_btn.setEnabled(0 <= row < count)
+        self.layer_clear_btn.setEnabled(count > 0)
 
     def _layer_edit_finished(self, row):
         self.refresh_applied_overlays()
@@ -5140,10 +5170,9 @@ class PanelDetailDialog(QDialog):
         p = self.working_panel
         name = Path(p.image_path).name if p.image_path else "画像なし"
         self.status.setText(
-            f"画像: {name}\\n"
-            f"ズーム: {p.image_zoom:.2f}x / オフセット: "
-            f"({p.image_offset.x():.0f}, {p.image_offset.y():.0f})\\n"
-            f"画像補正: {len(p.image_effects)} / 素材エフェクト: {len(p.panel_overlays)}"
+            f"コマ画像: {name}　｜　レイヤー: {len(p.panel_overlays)}\n"
+            f"ズーム: {p.image_zoom:.2f}x / 位置: "
+            f"({p.image_offset.x():.0f}, {p.image_offset.y():.0f}) / 画像補正: {len(p.image_effects)}"
         )
 
     def toggle_detail_preview(self):
@@ -5160,6 +5189,7 @@ class PanelDetailDialog(QDialog):
         self.detail_edit_side.setEnabled(False)
         self.preview.setEnabled(False)
         self.detail_play_button.setText("停止して編集")
+        self.detail_play_button.setIcon(self.style().standardIcon(QStyle.SP_MediaStop))
         self.preview.update()
         self.detail_preview_timer.start()
 
@@ -5187,7 +5217,8 @@ class PanelDetailDialog(QDialog):
         self.editor.stop_animation()
         self.detail_edit_side.setEnabled(True)
         self.preview.setEnabled(True)
-        self.detail_play_button.setText("動きを確認")
+        self.detail_play_button.setText("コマを再生")
+        self.detail_play_button.setIcon(self.style().standardIcon(QStyle.SP_MediaPlay))
         self.preview.update()
         self.update_status()
 
@@ -5491,6 +5522,7 @@ class MangaEditor(QMainWindow):
         playing = self.animation_timer.isActive()
         self.animation_action.setText("アニメ一時停止" if playing else "アニメ再生")
         self.animation_play_button.setText("一時停止" if playing else "再生")
+        self.animation_play_button.setIcon(self.style().standardIcon(QStyle.SP_MediaPause if playing else QStyle.SP_MediaPlay))
         previous = self.animation_slider.blockSignals(True)
         try:
             self.animation_slider.setRange(0, self._animation_duration_ms)
@@ -6549,7 +6581,7 @@ class MangaEditor(QMainWindow):
         self.frame_source_import_button.clicked.connect(self.import_frame_source_dialog)
         import_row = QHBoxLayout()
         import_row.addWidget(self.frame_source_import_button, 1)
-        self.frame_source_detail_button = QPushButton("詳細…")
+        self.frame_source_detail_button = QPushButton("順序・時間…")
         self.frame_source_detail_button.setToolTip("連番PNG / シートの再生順と個別表示時間を設定して登録")
         self.frame_source_detail_button.clicked.connect(lambda: self.import_frame_source_dialog(True))
         import_row.addWidget(self.frame_source_detail_button)
@@ -6742,9 +6774,11 @@ class MangaEditor(QMainWindow):
         timeline_lay.setSpacing(6)
         timeline_lay.addWidget(QLabel("アニメ"))
         self.animation_play_button = QPushButton("再生")
+        self.animation_play_button.setIcon(self.style().standardIcon(QStyle.SP_MediaPlay))
         self.animation_play_button.clicked.connect(self.toggle_animation)
         timeline_lay.addWidget(self.animation_play_button)
         self.animation_stop_button = QPushButton("停止")
+        self.animation_stop_button.setIcon(self.style().standardIcon(QStyle.SP_MediaStop))
         self.animation_stop_button.clicked.connect(self.stop_animation)
         timeline_lay.addWidget(self.animation_stop_button)
         self.animation_slider = QSlider(Qt.Horizontal)
@@ -10126,10 +10160,10 @@ class MangaEditor(QMainWindow):
         return True
 
     def show_debug_checklist(self):
-        text = """Manga Peta Editor v1.9.0-debug 現役デバッグリスト
+        text = """Manga Peta Editor v1.9.1-debug 現役デバッグリスト
 
 【v1.9.0 実機受入: 動く漫画】
-□ コマ詳細のレイヤー追加→設定→動き確認→停止→確定が自然に行える
+□ コマ詳細のレイヤー追加→動き・設定→コマを再生→停止→確定が自然に行える
 □ 連番PNG / シート素材と静止画レイヤーを同じコマで独立再生できる
 □ 上下揺れを設定した素材と既存文字/吹き出しの表示・保存・再読込が正常
 □ 普段の静止画漫画編集に余分な手順が増えていない
