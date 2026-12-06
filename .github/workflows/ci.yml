@@ -52,6 +52,13 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: python -m unittest discover -v -s tests -p "test_gui_qtest.py" -k test_small_window_scroll_reaches_panel_effect_and_page_controls
 
+      - name: Layer UI discoverability on native Qt Windows backend
+        env:
+          QT_QPA_PLATFORM: windows
+          MPE_GUI_QA_OUTPUT: gui-qa-artifacts
+          PYTHONUNBUFFERED: "1"
+        run: python -m unittest discover -v -s tests -p "test_panel_layers.py" -k test_intuitive_layer_controls_compact_dialog
+
       - name: Upload synthetic GUI screenshots
         if: always()
         uses: actions/upload-artifact@v4
