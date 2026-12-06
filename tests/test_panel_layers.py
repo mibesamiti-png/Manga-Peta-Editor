@@ -1,0 +1,189 @@
+"""ALC-2: independent panel layer composition and timeline sampling."""
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PIL import Image
+from PySide6.QtCore import QRectF
+from PySide6.QtWidgets import QApplication
+
+import app
+
+
+class PanelLayerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.qt = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="mpe_alc2_")
+        self.root = Path(self.tmp.name)
+        self.white = self.root / "white.png"
+        self.green = self.root / "green.png"
+        self.red = self.root / "red.png"
+        self.blue = self.root / "blue.png"
+        for path, color in ((self.white, (255,255,255,255)),
+                            (self.green, (0,240,0,255)),
+                            (self.red, (240,0,0,255)),
+                            (self.blue, (0,0,240,255))):
+            Image.new("RGBA", (16,16), color).save(path)
+        self.source = app.create_frame_package(self.root / "two.mpeanim",
+                                               [self.red,self.blue], [100,100])
+        self.editor = app.MangaEditor()
+        self.editor.autosave_timer.stop()
+        self.editor.recovery_path = self.root / "recovery.json"
+        self.editor.set_page_size(420,500)
+
+    def tearDown(self):
+        self.editor.stop_animation()
+        with patch.object(self.editor, "_has_unsaved_changes", return_value=False):
+            self.editor.close()
+        QApplication.processEvents()
+        self.tmp.cleanup()
+
+    def panel(self, base=True):
+        panel = app.PanelItem(QRectF(0,0,200,200), str(self.white) if base else "",
+                              custom_points=[[0,0],[200,0],[200,200],[100,100],[0,200]])
+        panel.setPos(100,100)
+        self.editor.current_scene().addItem(panel)
+        return panel
+
+    def pixel(self,x,y):
+        return self.editor.render_scene_to_image(self.editor.current_scene()).pixelColor(x,y)
+
+    def test_same_source_two_independent_layers_and_clipping(self):
+        panel = self.panel()
+        for offset in (-45,45):
+            self.assertTrue(panel.add_panel_overlay(str(self.source)))
+            panel.set_layer_properties(len(panel.panel_overlays)-1, mode="free", scale=.4,
+                                       offset_x=offset, offset_y=-50, sampling="nearest")
+        panel.set_layer_properties(1, speed=2.0, source_offset_ms=100, role="character")
+        self.editor.record_history()
+        before = json.loads(json.dumps(self.editor.project_data()))
+        history = self.editor.pages[0]["history_index"]
+        self.assertEqual(self.editor.set_animation_time(0),1)
+        self.assertGreater(self.pixel(155,150).red(),200)
+        self.assertGreater(self.pixel(245,150).blue(),200)
+        self.assertEqual(len(self.editor._animation_clips),2)  # static base + shared source
+        self.assertEqual(self.editor._animation_pixels,512)
+        self.assertEqual(self.editor.set_animation_time(100),1)
+        self.assertGreater(self.pixel(155,150).blue(),200)
+        self.assertGreater(self.pixel(245,150).blue(),200)
+        panel.set_layer_properties(1, source_offset_ms=0, speed=2.0)
+        self.editor.set_animation_time(100)
+        self.assertGreater(self.pixel(245,150).red(),200)
+        panel.set_layer_properties(1, offset_x=0, offset_y=65, scale=.8)
+        self.editor.set_animation_time(100)
+        self.assertEqual(self.pixel(200,270).getRgb(),(255,255,255,255))
+        # Preview changes no serialized history. Only explicit settings differ.
+        self.assertEqual(self.editor.pages[0]["history_index"],history)
+        self.assertEqual(before["pages"][0]["items"][0]["panel_overlays"][1]["speed"],2.0)
+        self.editor.stop_animation()
+        self.assertFalse(panel._layer_preview)
+        self.assertEqual(self.editor._animation_pixels,0)
+
+    def test_timed_static_layer_and_nonloop_animation(self):
+        panel = self.panel()
+        panel.add_panel_overlay(str(self.source))
+        panel.set_layer_properties(0,start_ms=100,end_ms=500,loop=False)
+        panel.add_panel_overlay(str(self.green))
+        panel.set_layer_properties(1,start_ms=200,end_ms=300,opacity=.5)
+        for t, color in ((0,"white"),(99,"white"),(100,"red"),(199,"red"),
+                         (200,"mix"),(299,"mix"),(300,"blue"),(499,"blue"),(500,"white")):
+            with self.subTest(t=t):
+                self.assertEqual(self.editor.set_animation_time(t),1)
+                c=self.pixel(140,140)
+                if color=="white": self.assertEqual(c.getRgb(),(255,255,255,255))
+                elif color=="red": self.assertGreater(c.red(),200)
+                elif color=="blue": self.assertGreater(c.blue(),200)
+                else:
+                    self.assertTrue(110<=c.green()<=130)
+                    self.assertTrue(110<=c.blue()<=130)
+        self.editor.stop_animation()
+        self.assertEqual(self.pixel(140,140).getRgb(),(255,255,255,255))
+        # Static-only timed layers must keep the page clock alive.
+        panel.panel_overlays.pop(0)
+        self.assertEqual(self.editor.set_animation_time(0),1)
+        self.assertEqual(self.editor.set_animation_time(250),1)
+        self.assertGreater(self.pixel(140,140).green(),240)
+
+    def test_order_visibility_opacity_legacy_and_nearest(self):
+        panel=self.panel()
+        panel.add_panel_overlay(str(self.red))
+        panel.add_panel_overlay(str(self.blue))
+        self.assertGreater(self.pixel(140,140).blue(),200)
+        panel.move_layer(1,0)
+        self.assertGreater(self.pixel(140,140).red(),200)
+        panel.set_layer_properties(1,visible=False)
+        self.assertGreater(self.pixel(140,140).blue(),200)
+        panel.set_layer_properties(1,visible=True,opacity=.5)
+        c=self.pixel(140,140)
+        self.assertTrue(110<=c.red()<=130 and 110<=c.blue()<=130)
+        panel.clear_panel_overlays()
+        # A two-pixel hard boundary, magnified over the panel.
+        path=self.root/"pixel.png"
+        image=Image.new("RGBA",(2,1),(240,0,0,255))
+        image.putpixel((1,0),(0,0,240,255)); image.save(path)
+        panel.add_panel_overlay(str(path))
+        panel.set_layer_properties(0,sampling="nearest")
+        pixels=[self.pixel(x,130) for x in range(190,210)]
+        self.assertTrue(all((p.red()>220 and p.blue()<20) or
+                            (p.blue()>220 and p.red()<20) for p in pixels))
+        panel.set_layer_properties(0,sampling="smooth")
+        self.assertTrue(any(20<self.pixel(x,130).red()<220 for x in range(190,210)))
+
+    def test_layer_settings_portable_and_effect_history(self):
+        panel=self.panel()
+        panel.add_panel_overlay(str(self.source))
+        self.editor.record_history()
+        before=self.editor._capture_effect_state([panel])
+        panel.set_layer_properties(0,name="character",role="character",mode="free",
+                                   scale=.75,offset_x=12,offset_y=-25,rotation=15,
+                                   opacity=.8,speed=1.5,start_ms=50,end_ms=800,
+                                   source_offset_ms=80,loop=False,sampling="nearest")
+        self.editor._finish_effect_change(before,"layer settings",[panel])
+        expected=app.panel_layer_settings(panel.panel_overlays[0])
+        self.editor.effect_undo()
+        self.assertEqual(app.panel_layer_settings(panel.panel_overlays[0])["speed"],1)
+        self.editor.effect_redo()
+        self.assertEqual(app.panel_layer_settings(panel.panel_overlays[0]),expected)
+        self.editor.set_animation_time(150)
+        before=json.loads(json.dumps(self.editor.project_data()))
+        self.editor.set_animation_time(300)
+        self.assertEqual(self.editor.project_data(),before)
+        target=self.root/"layers.mpe.json"
+        self.assertTrue(self.editor._save_project_to(target))
+        data=json.loads(target.read_text(encoding="utf-8"))
+        self.source.unlink()
+        self.editor.load_project_data(data,project_path=str(target))
+        restored=next(i for i in self.editor.current_scene().items() if isinstance(i,app.PanelItem))
+        self.assertEqual(app.panel_layer_settings(restored.panel_overlays[0]),expected)
+        self.assertTrue(Path(restored.panel_overlays[0]["path"]).is_file())
+        self.assertEqual(self.editor.set_animation_time(150),1)
+
+    def test_output_uses_same_timed_layer_compositor(self):
+        panel=self.panel()
+        panel.add_panel_overlay(str(self.source))
+        panel.set_layer_properties(0,start_ms=100,end_ms=300,source_offset_ms=100,loop=False)
+        self.editor.record_history()
+        before=json.loads(json.dumps(self.editor.project_data()))
+        output=self.root/"layers.zip"
+        self.assertEqual(self.editor.export_animation_file(output,"zip",400,10,100),4)
+        colors=[]
+        with zipfile.ZipFile(output) as archive:
+            for index in range(4):
+                with Image.open(io.BytesIO(archive.read(f"frame_{index:05d}.png"))) as image:
+                    colors.append(image.convert("RGB").getpixel((140,140)))
+        self.assertEqual(colors,[(255,255,255),(0,0,240),(0,0,240),(255,255,255)])
+        self.assertEqual(self.editor.project_data(),before)
+        self.assertEqual(self.editor._animation_pixels,0)
+
+
+if __name__=="__main__":
+    unittest.main()
