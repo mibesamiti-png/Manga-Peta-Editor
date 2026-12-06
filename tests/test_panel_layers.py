@@ -212,6 +212,54 @@ class PanelLayerTests(unittest.TestCase):
         self.assertEqual(self.editor.set_animation_time(250),1)
         self.assertLess(self.pixel(200,165).green(),50)
 
+    def test_detail_preview_reuses_sampler_without_committing_work(self):
+        panel=app.PanelItem(QRectF(0,0,200,200), str(self.white))
+        panel.setPos(100,100)
+        self.editor.current_scene().addItem(panel)
+        panel.add_panel_overlay(str(self.source))
+        panel.set_layer_properties(0,mode="free",scale=.2,motion="bob",
+                                   motion_strength=10,motion_period_ms=1000)
+        self.editor.record_history()
+        before=json.loads(json.dumps(self.editor.project_data()))
+        history=self.editor.pages[0]["history_index"]
+        detail=app.PanelDetailDialog(self.editor,panel)
+        try:
+            detail.working_panel.set_layer_properties(0,motion_strength=20)
+            with patch.object(app.time,"monotonic",return_value=10):
+                detail.detail_play_button.click()
+            self.assertTrue(detail.detail_preview_timer.isActive())
+            self.assertFalse(detail.detail_edit_side.isEnabled())
+            self.assertIsNone(panel._layer_preview_time)
+            self.assertEqual(detail.working_panel._layer_preview_time,0)
+            with patch.object(app.time,"monotonic",return_value=10.251):
+                detail._detail_preview_tick()
+            work=detail.working_panel
+            self.assertGreaterEqual(work._layer_preview_time,250)
+            self.assertLess(work._layer_preview_time,253)
+            frame=work._layer_preview[id(work.panel_overlays[0])][1]
+            self.assertGreater(frame.toImage().pixelColor(8,8).red(),200)
+            self.assertAlmostEqual(app.panel_layer_motion_y(
+                app.panel_layer_settings(work.panel_overlays[0]),
+                work._layer_preview_time,200),-40,delta=.1)
+            self.assertEqual(self.editor.project_data(),before)
+            self.assertEqual(self.editor.pages[0]["history_index"],history)
+            detail.detail_play_button.click()
+            self.assertFalse(detail.detail_preview_timer.isActive())
+            self.assertTrue(detail.detail_edit_side.isEnabled())
+            self.assertIsNone(work._layer_preview_time)
+            self.assertFalse(work._layer_preview)
+            self.assertEqual(self.editor._animation_pixels,0)
+            detail.detail_play_button.click()
+            self.assertTrue(detail.detail_preview_timer.isActive())
+            detail.reject()
+            self.assertFalse(detail.detail_preview_timer.isActive())
+            self.assertEqual(self.editor._animation_pixels,0)
+            self.assertEqual(self.editor.project_data(),before)
+            self.assertEqual(self.editor.pages[0]["history_index"],history)
+        finally:
+            detail.reject()
+            detail.deleteLater()
+
     def test_output_uses_same_timed_layer_compositor(self):
         panel=self.panel()
         panel.add_panel_overlay(str(self.source))
