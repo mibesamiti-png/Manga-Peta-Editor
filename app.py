@@ -4722,7 +4722,7 @@ class PanelDetailDialog(QDialog):
         effect_lay.addWidget(effect_apply)
 
         self.effect_category.currentIndexChanged.connect(self.populate_effect_assets)
-        self.detail_tabs.addTab(effect_tab, "レイヤー / Effect")
+        self.detail_tabs.addTab(effect_tab, "レイヤー・動き")
         self.detail_tabs.addTab(correction_tab, "画像補正")
 
         # コマ内文字は一旦廃止。旧データは互換性のため内部保持のみ。
@@ -10155,10 +10155,10 @@ class MangaEditor(QMainWindow):
         return True
 
     def show_debug_checklist(self):
-        text = """Manga Peta Editor v1.9.0-debug 現役デバッグリスト
+        text = """Manga Peta Editor v1.9.1-debug 現役デバッグリスト
 
 【v1.9.0 実機受入: 動く漫画】
-□ コマ詳細のレイヤー追加→設定→動き確認→停止→確定が自然に行える
+□ コマ詳細のレイヤー追加→動き・設定→コマを再生→停止→確定が自然に行える
 □ 連番PNG / シート素材と静止画レイヤーを同じコマで独立再生できる
 □ 上下揺れを設定した素材と既存文字/吹き出しの表示・保存・再読込が正常
 □ 普段の静止画漫画編集に余分な手順が増えていない
