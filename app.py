@@ -856,12 +856,12 @@ class HistoryScene(QGraphicsScene):
         self._press_positions = {
             item: QPointF(item.pos())
             for item in self.selectedItems()
-            if item.parentItem() is None
+            if is_editable_scene_item(item)
         }
 
     def mouseReleaseEvent(self, event):
         super().mouseReleaseEvent(event)
-        selected = [i for i in self.selectedItems() if i.parentItem() is None]
+        selected = [i for i in self.selectedItems() if is_editable_scene_item(i)]
         moved = False
         for item in selected:
             before = self._press_positions.get(item)
@@ -1412,6 +1412,8 @@ class EditableTextItem(QGraphicsTextItem):
             edit_action = menu.addAction("文字を編集…")
             front_action = menu.addAction("最前面へ")
             back_action = menu.addAction("最背面へ")
+            owner_action = menu.addAction("所属コマを変更…" if caption_owner(self) else "コマに所属…")
+            detach_action = menu.addAction("コマから独立") if caption_owner(self) else None
             action = menu.exec(event.screenPos())
             if action == edit_action:
                 editor.edit_text_object(self)
@@ -1419,6 +1421,10 @@ class EditableTextItem(QGraphicsTextItem):
                 editor.item_to_front(self)
             elif action == back_action:
                 editor.item_to_back(self)
+            elif action == owner_action:
+                editor.choose_caption_panel(self)
+            elif detach_action is not None and action == detach_action:
+                editor.change_caption_owner(self, None)
             event.accept()
             return
         super().contextMenuEvent(event)
@@ -1586,6 +1592,8 @@ class VerticalTextItem(QGraphicsItem):
             edit_action = menu.addAction("縦書き文字を編集…")
             front_action = menu.addAction("最前面へ")
             back_action = menu.addAction("最背面へ")
+            owner_action = menu.addAction("所属コマを変更…" if caption_owner(self) else "コマに所属…")
+            detach_action = menu.addAction("コマから独立") if caption_owner(self) else None
             action = menu.exec(event.screenPos())
             if action == edit_action:
                 editor.edit_text_object(self)
@@ -1593,6 +1601,10 @@ class VerticalTextItem(QGraphicsItem):
                 editor.item_to_front(self)
             elif action == back_action:
                 editor.item_to_back(self)
+            elif action == owner_action:
+                editor.choose_caption_panel(self)
+            elif detach_action is not None and action == detach_action:
+                editor.change_caption_owner(self, None)
             event.accept()
             return
         super().contextMenuEvent(event)
@@ -1746,6 +1758,8 @@ class BubbleItem(QGraphicsPathItem):
             edit_action = menu.addAction("セリフを編集…")
             front_action = menu.addAction("最前面へ")
             back_action = menu.addAction("最背面へ")
+            owner_action = menu.addAction("所属コマを変更…" if caption_owner(self) else "コマに所属…")
+            detach_action = menu.addAction("コマから独立") if caption_owner(self) else None
             action = menu.exec(event.screenPos())
             if action == edit_action:
                 editor.edit_text_object(self)
@@ -1753,6 +1767,10 @@ class BubbleItem(QGraphicsPathItem):
                 editor.item_to_front(self)
             elif action == back_action:
                 editor.item_to_back(self)
+            elif action == owner_action:
+                editor.choose_caption_panel(self)
+            elif detach_action is not None and action == detach_action:
+                editor.change_caption_owner(self, None)
             event.accept()
             return
         super().contextMenuEvent(event)
@@ -1768,6 +1786,66 @@ class BubbleItem(QGraphicsPathItem):
             "z": self.zValue(), "opacity": self.opacity(),
         }
 
+
+def caption_owner(item):
+    parent = item.parentItem()
+    if isinstance(parent, PanelCaptionClip):
+        return parent.parentItem()
+    return None
+
+
+def is_editable_scene_item(item):
+    return item.parentItem() is None or caption_owner(item) is not None
+
+
+class PanelCaptionClip(QGraphicsPathItem):
+    """An exact polygon clip separate from the panel's interactive handle shape."""
+    def __init__(self, panel):
+        super().__init__(panel.panel_path(), panel)
+        self.setPen(QPen(Qt.NoPen))
+        self.setBrush(QBrush(Qt.NoBrush))
+        self.setAcceptedMouseButtons(Qt.NoButton)
+        self.setFlag(QGraphicsItem.ItemClipsChildrenToShape, True)
+
+    def shape(self):
+        return self.path()
+
+
+def reparent_caption(item, panel):
+    """Preserve scene-space position/rotation/scale for the existing text classes."""
+    if not isinstance(item, (EditableTextItem, VerticalTextItem, BubbleItem)):
+        return False
+    if panel is caption_owner(item):
+        return False
+    origin = item.mapToScene(QPointF(0, 0))
+    axis = item.mapToScene(QPointF(1, 0))
+    visible = item.isVisibleTo(item.parentItem()) if item.parentItem() else item.isVisible()
+    parent = panel.caption_clip() if panel is not None else None
+    if parent is not None:
+        origin = parent.mapFromScene(origin)
+        axis = parent.mapFromScene(axis)
+    delta = axis - origin
+    item.setParentItem(parent)
+    item.setTransformOriginPoint(0, 0)
+    item.setPos(origin)
+    item.setRotation(math.degrees(math.atan2(delta.y(), delta.x())))
+    item.setScale(math.hypot(delta.x(), delta.y()))
+    item.setVisible(visible)
+    if panel is not None:
+        item.setZValue(max([other.zValue() for other in parent.childItems() if other is not item] or [0])+10)
+    else:
+        item.setZValue(max([other.zValue() for other in item.scene().items()
+                            if other.parentItem() is None and other is not item] or [100])+10)
+    return True
+
+
+def redistribute_owned_captions(panel, children=()):
+    # Never silently duplicate or discard a caption on panel split/delete.
+    # Use center containment for a unique child; otherwise keep it free.
+    for caption in panel.owned_captions():
+        center = caption.sceneBoundingRect().center()
+        matches = [p for p in children if p.panel_path().contains(p.mapFromScene(center))]
+        reparent_caption(caption, matches[0] if len(matches)==1 else None)
 
 PANEL_LAYER_DEFAULTS = {
     "name": "", "role": "effect", "visible": True,
@@ -1845,6 +1923,7 @@ class PanelItem(QGraphicsRectItem):
         self.panel_overlays = json.loads(json.dumps(panel_overlays or []))
         self._layer_preview_time = None
         self._layer_preview = {}
+        self._caption_clip = None
         self.effect_uid = uuid.uuid4().hex
         self.image_zoom = float(image_zoom or 1.0)
         off = image_offset or [0.0, 0.0]
@@ -1879,6 +1958,22 @@ class PanelItem(QGraphicsRectItem):
         self.setAcceptHoverEvents(True)
         if self.image_effects and not self.original_image_pixmap.isNull():
             self.rebuild_image_effects()
+
+    def caption_clip(self):
+        if self._caption_clip is None:
+            self._caption_clip = PanelCaptionClip(self)
+        return self._caption_clip
+
+    def owned_captions(self):
+        return list(self._caption_clip.childItems()) if self._caption_clip is not None else []
+
+    def update(self, *args):
+        clip = getattr(self, "_caption_clip", None)
+        if clip is not None:
+            path = self.panel_path()
+            if clip.path() != path:
+                clip.setPath(path)
+        super().update(*args)
 
     def _default_corner_points(self):
         r = self.rect(); dx = abs(self.skew) * r.width()
@@ -2505,6 +2600,9 @@ class PanelItem(QGraphicsRectItem):
             "panel_texts": self.panel_texts,
             "panel_overlays": self.panel_overlays,
             "effect_uid": self.effect_uid,
+            **({"owned_captions": [dict(c.serialize(), visible=c.isVisibleTo(self._caption_clip))
+                                    for c in sorted(self.owned_captions(), key=lambda c: c.zValue())]}
+               if self.owned_captions() else {}),
             "skew":self.skew, "custom_points":custom
         }
 
@@ -2766,7 +2864,7 @@ class CanvasView(QGraphicsView):
             return None
         candidates = [
             i for i in self.scene().items(scene_pos)
-            if i.parentItem() is None and i.isVisible()
+            if is_editable_scene_item(i) and i.isVisible()
         ]
         # Editing usability takes priority over z-order for text.
         for cls in (EditableTextItem, VerticalTextItem, BubbleItem):
@@ -2780,7 +2878,7 @@ class CanvasView(QGraphicsView):
             return None
         editor = self.window()
         mode = editor.mode_combo.currentData() if hasattr(editor, "mode_combo") else "select"
-        candidates = [i for i in self.scene().items(scene_pos) if i.parentItem() is None and i.isVisible()]
+        candidates = [i for i in self.scene().items(scene_pos) if is_editable_scene_item(i) and i.isVisible()]
         if mode == "effect":
             for i in candidates:
                 if isinstance(i, ImageItem):
@@ -2964,6 +3062,9 @@ class CanvasView(QGraphicsView):
                 delta = pos - self._forced_text_drag_start_scene
                 if abs(delta.x()) > 0.5 or abs(delta.y()) > 0.5:
                     self._forced_text_drag_moved = True
+                parent = item.parentItem()
+                if parent is not None:
+                    delta = parent.mapFromScene(pos) - parent.mapFromScene(self._forced_text_drag_start_scene)
                 item.setPos(self._forced_text_drag_start_pos + delta)
             event.accept()
             return
@@ -6566,6 +6667,9 @@ class MangaEditor(QMainWindow):
         detail = menu.addAction("詳細データを表示…")
         edit = menu.addAction("編集")
         visible = menu.addAction("表示 / 非表示")
+        caption = isinstance(obj, (EditableTextItem, VerticalTextItem, BubbleItem))
+        attach = menu.addAction("所属コマ…") if caption else None
+        detach = menu.addAction("コマから独立") if caption and caption_owner(obj) else None
         chosen = menu.exec(source.mapToGlobal(pos))
         if chosen == detail:
             self.show_layer_data_preview(obj)
@@ -6573,6 +6677,10 @@ class MangaEditor(QMainWindow):
             self.edit_layer_from_list(source)
         elif chosen == visible:
             self.toggle_layer_visibility(source)
+        elif attach is not None and chosen == attach:
+            self.choose_caption_panel(obj)
+        elif detach is not None and chosen == detach:
+            self.change_caption_owner(obj, None)
 
     def show_layer_data_preview(self, obj):
         dlg = QDialog(self)
@@ -7750,6 +7858,9 @@ class MangaEditor(QMainWindow):
                                 item.image_offset.x()*sx,
                                 item.image_offset.y()*sy,
                             )
+                            for caption in item.owned_captions():
+                                caption.setPos(caption.pos().x()*sx, caption.pos().y()*sy)
+                                caption.setScale(caption.scale()*uniform)
                             item.sync_transform_origin_to_visual_center()
                             item.update()
                         else:
@@ -8157,6 +8268,36 @@ class MangaEditor(QMainWindow):
         if record:
             self.record_history()
         return item
+
+    def change_caption_owner(self, caption, panel):
+        scene = self.current_scene()
+        if caption.scene() is not scene or (panel is not None and
+                (not isinstance(panel, PanelItem) or panel.scene() is not scene)):
+            return False
+        if not reparent_caption(caption, panel):
+            return False
+        self.record_history()
+        self.refresh_layer_list()
+        return True
+
+    def choose_caption_panel(self, caption):
+        panels = [p for p in self.current_scene().items(Qt.AscendingOrder)
+                  if isinstance(p, PanelItem) and p.isVisible()]
+        if not panels:
+            self.statusBar().showMessage("所属先のコマがありません", 2500)
+            return
+        center = caption.sceneBoundingRect().center()
+        labels = [f"{i+1}: {Path(p.image_path).name or 'コマ'} "
+                  f"({p.scenePos().x():.0f}, {p.scenePos().y():.0f})"
+                  for i,p in enumerate(panels)]
+        default = next((i for i,p in enumerate(panels)
+                        if p is caption_owner(caption)), None)
+        if default is None:
+            default = next((i for i,p in enumerate(panels)
+                            if p.panel_path().contains(p.mapFromScene(center))), 0)
+        label, ok = QInputDialog.getItem(self, "所属コマ", "所属先を選択", labels, default, False)
+        if ok:
+            self.change_caption_owner(caption, panels[labels.index(label)])
 
     def add_text(self):
         item = EditableTextItem("ダブルクリックで編集")
@@ -8644,6 +8785,7 @@ class MangaEditor(QMainWindow):
             scene.addItem(child)
             children.append(child)
 
+        redistribute_owned_captions(panel, children)
         scene.removeItem(panel)
         scene.clearSelection()
         for child in children:
@@ -8862,6 +9004,7 @@ class MangaEditor(QMainWindow):
             scene.addItem(child)
             children.append(child)
 
+        redistribute_owned_captions(panel, children)
         scene.removeItem(panel)
         scene.clearSelection()
         for child in children:
@@ -8888,6 +9031,7 @@ class MangaEditor(QMainWindow):
         scene = self.current_scene()
         for item in list(scene.items()):
             if isinstance(item, PanelItem):
+                redistribute_owned_captions(item)
                 scene.removeItem(item)
 
     def apply_n_panel_template_from_ui(self):
@@ -9111,12 +9255,13 @@ class MangaEditor(QMainWindow):
                 kind = "コマ（自由四隅）" if item.custom_points is not None else "コマ"
         else:
             kind = item.__class__.__name__
-        return f"{visible}  z={item.zValue():g}  {kind}"
+        owner = " [コマ所属]" if caption_owner(item) is not None else ""
+        return f"{visible}  z={item.zValue():g}  {kind}{owner}"
 
     def refresh_layer_list(self):
         scene = self.current_scene()
         self.layer_item_refs = (
-            [i for i in scene.items(Qt.DescendingOrder) if i.parentItem() is None]
+            [i for i in scene.items(Qt.DescendingOrder) if is_editable_scene_item(i)]
             if scene else []
         )
 
@@ -9635,7 +9780,7 @@ class MangaEditor(QMainWindow):
         others = [
             i.zValue()
             for i in scene.items()
-            if i.parentItem() is None and i is not obj
+            if i.parentItem() is obj.parentItem() and i is not obj
         ]
         obj.setZValue((max(others) if others else 0.0) + 10.0)
         self.record_history()
@@ -9652,7 +9797,7 @@ class MangaEditor(QMainWindow):
         others = [
             i.zValue()
             for i in scene.items()
-            if i.parentItem() is None and i is not obj
+            if i.parentItem() is obj.parentItem() and i is not obj
         ]
         obj.setZValue((min(others) if others else 0.0) - 10.0)
         self.record_history()
@@ -9678,6 +9823,7 @@ class MangaEditor(QMainWindow):
         if not panels:
             return False
         for panel in panels:
+            redistribute_owned_captions(panel)
             scene.removeItem(panel)
         self.record_history()
         self.statusBar().showMessage(f"X: {len(panels)}個のコマを削除しました", 2000)
@@ -9687,20 +9833,35 @@ class MangaEditor(QMainWindow):
         scene = self.current_scene()
         if not scene:
             return
-        items = [i for i in self.selected() if i.parentItem() is None]
+        items = [i for i in self.selected() if is_editable_scene_item(i)]
         if not items:
             return
         for item in items:
-            scene.removeItem(item)
+            if isinstance(item, PanelItem):
+                redistribute_owned_captions(item)
+        for item in items:
+            if item.scene() is scene:
+                scene.removeItem(item)
         self.record_history()
         self.refresh_layer_list()
 
     def copy_selection(self):
-        self.clipboard_data = json.loads(json.dumps([
-            i.serialize()
-            for i in self.selected()
-            if i.parentItem() is None and hasattr(i, "serialize")
-        ]))
+        selected = self.selected()
+        payload = []
+        for i in selected:
+            if not is_editable_scene_item(i) or not hasattr(i, "serialize"):
+                continue
+            owner = caption_owner(i)
+            if owner is not None and owner in selected:
+                continue  # already nested in the selected panel
+            entry = i.serialize()
+            if owner is not None:
+                origin = i.mapToScene(QPointF(0,0))
+                delta = i.mapToScene(QPointF(1,0))-origin
+                entry.update(x=origin.x(),y=origin.y(),rotation=math.degrees(math.atan2(delta.y(),delta.x())),
+                             scale=math.hypot(delta.x(),delta.y()))
+            payload.append(entry)
+        self.clipboard_data = json.loads(json.dumps(payload))
         if self.clipboard_data:
             self.statusBar().showMessage(f"{len(self.clipboard_data)}個コピーしました", 1500)
 
@@ -10385,12 +10546,14 @@ class MangaEditor(QMainWindow):
                 overlay["path"] = self._resolve_overlay_asset_ref(raw)
         return result
 
-    def deserialize_scene(self, scene, items, offset=None):
+    def deserialize_scene(self, scene, items, offset=None, caption_panel=None):
         is_paste = offset is not None
         offset = offset or QPointF(0, 0)
         created = []
         for d in items:
             t = d.get("type")
+            if caption_panel is not None and t not in {"text","vertical_text","bubble"}:
+                continue
             item = None
             if t == "image":
                 p = self._resolve_project_path(d.get("source_path", ""))
@@ -10486,8 +10649,13 @@ class MangaEditor(QMainWindow):
                 item.setZValue(d.get("z", 0))
                 item.setOpacity(float(d.get("opacity", 1.0)))
                 item.setVisible(bool(d.get("visible", True)))
-                scene.addItem(item)
+                if caption_panel is not None:
+                    item.setParentItem(caption_panel.caption_clip())
+                else:
+                    scene.addItem(item)
                 created.append(item)
+                if isinstance(item, PanelItem):
+                    self.deserialize_scene(scene, d.get("owned_captions", []), caption_panel=item)
         return created
 
     def project_data(self):
