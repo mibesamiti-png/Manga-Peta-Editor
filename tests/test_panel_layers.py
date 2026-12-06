@@ -185,5 +185,102 @@ class PanelLayerTests(unittest.TestCase):
         self.assertEqual(self.editor._animation_pixels,0)
 
 
+    def test_detail_layer_file_add_reorder_settings_cancel_and_local_history(self):
+        panel = self.panel(base=False)
+        self.editor.record_history()
+        dialog = app.PanelDetailDialog(self.editor, panel)
+        with patch.object(app.QFileDialog,"getOpenFileNames",
+                          return_value=([str(self.red),str(self.source)],"Images")):
+            dialog.layer_add_btn.click()
+        self.assertEqual(len(dialog.working_panel.panel_overlays),2)
+        self.assertEqual(len(panel.panel_overlays),0)
+        self.assertEqual(dialog.applied_overlay_list.currentRow(),1)
+        dialog.layer_up_btn.click()
+        self.assertEqual(dialog.applied_overlay_list.currentRow(),0)
+        self.assertTrue(dialog.working_panel.panel_overlays[0]["path"].endswith(".mpeanim"))
+        with patch.object(app.PanelLayerSettingsDialog,"exec",return_value=app.QDialog.Rejected):
+            dialog.layer_settings_btn.click()
+        self.assertNotIn("speed",dialog.working_panel.panel_overlays[0])
+        def configure(d):
+            self.assertTrue(d.animated)
+            d.name_edit.setText("character A")
+            d.role_combo.setCurrentIndex(d.role_combo.findData("character"))
+            d.speed_spin.setValue(1.5)
+            d.offset_spin.setValue(.1)
+            d.start_spin.setValue(.05)
+            d.end_check.setChecked(True)
+            d.end_spin.setValue(.8)
+            d.loop_check.setChecked(False)
+            d.sampling_combo.setCurrentIndex(d.sampling_combo.findData("nearest"))
+            d.accept()
+            return d.result()
+        with patch.object(app.PanelLayerSettingsDialog,"exec",configure):
+            dialog.layer_settings_btn.click()
+        settings=app.panel_layer_settings(dialog.working_panel.panel_overlays[0])
+        self.assertEqual(settings["name"],"character A")
+        self.assertEqual(settings["speed"],1.5)
+        self.assertEqual(settings["source_offset_ms"],100)
+        self.assertEqual(settings["start_ms"],50)
+        self.assertEqual(settings["end_ms"],800)
+        self.assertFalse(settings["loop"])
+        self.assertEqual(settings["sampling"],"nearest")
+        dialog.local_effect_undo()
+        self.assertEqual(app.panel_layer_settings(dialog.working_panel.panel_overlays[0])["speed"],1)
+        dialog.local_effect_redo()
+        self.assertEqual(app.panel_layer_settings(dialog.working_panel.panel_overlays[0]),settings)
+        dialog.accept()
+        self.assertEqual(app.panel_layer_settings(panel.panel_overlays[0]),settings)
+        self.editor.undo()
+        restored=next(i for i in self.editor.current_scene().items() if isinstance(i,app.PanelItem))
+        self.assertEqual(restored.panel_overlays,[])
+        self.editor.redo()
+        restored=next(i for i in self.editor.current_scene().items() if isinstance(i,app.PanelItem))
+        self.assertEqual(app.panel_layer_settings(restored.panel_overlays[0]),settings)
+
+    def test_static_settings_hide_source_playback_controls(self):
+        panel=self.panel()
+        panel.add_panel_overlay(str(self.red))
+        layer=panel.panel_overlays[0]
+        before=json.loads(json.dumps(layer))
+        dialog=app.PanelLayerSettingsDialog(self.editor,layer)
+        self.assertFalse(dialog.animated)
+        self.assertTrue(dialog.animation_box.isHidden())
+        self.assertNotIn("speed",dialog.values())
+        dialog.visible_check.setChecked(False)
+        dialog.reject()
+        self.assertEqual(layer,before)
+
+    def test_layer_duplicate_split_preserve_attributes_and_independent_records(self):
+        panel=app.PanelItem(QRectF(0,0,200,200), str(self.white))
+        panel.setPos(100,100)
+        self.editor.current_scene().addItem(panel)
+        panel.add_panel_overlay(str(self.source))
+        panel.set_layer_properties(0,name="actor",speed=2,source_offset_ms=100,
+                                   start_ms=30,loop=False,sampling="nearest")
+        expected=app.panel_layer_settings(panel.panel_overlays[0])
+        self.editor.current_scene().clearSelection()
+        panel.setSelected(True)
+        self.editor.record_history()
+        self.assertTrue(self.editor.duplicate_selected_panels())
+        panels=[i for i in self.editor.current_scene().items() if isinstance(i,app.PanelItem)]
+        self.assertEqual(len(panels),2)
+        self.assertEqual(len({p.effect_uid for p in panels}),2)
+        self.assertTrue(all(app.panel_layer_settings(p.panel_overlays[0])==expected for p in panels))
+        duplicate=next(p for p in panels if p is not panel)
+        duplicate.set_layer_properties(0,speed=3)
+        self.assertEqual(panel.panel_overlays[0]["speed"],2)
+        self.editor.current_scene().clearSelection()
+        panel.setSelected(True)
+        self.editor.panel_split_gap_spin.setValue(0)
+        with patch.object(app.QMessageBox,"information",side_effect=AssertionError("unexpected split dialog")):
+            self.editor.split_selected_panel_n("vertical",count=2)
+        children=[p for p in self.editor.current_scene().items()
+                  if isinstance(p,app.PanelItem) and p is not duplicate]
+        self.assertEqual(len(children),2)
+        self.assertTrue(all(app.panel_layer_settings(p.panel_overlays[0])==expected for p in children))
+        children[0].set_layer_properties(0,speed=4)
+        self.assertEqual(children[1].panel_overlays[0]["speed"],2)
+
+
 if __name__=="__main__":
     unittest.main()
