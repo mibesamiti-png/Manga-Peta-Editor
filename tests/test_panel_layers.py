@@ -167,6 +167,51 @@ class PanelLayerTests(unittest.TestCase):
         self.assertTrue(Path(restored.panel_overlays[0]["path"]).is_file())
         self.assertEqual(self.editor.set_animation_time(150),1)
 
+    def test_static_bob_uses_page_clock_and_matches_output(self):
+        panel=app.PanelItem(QRectF(0,0,200,200), str(self.white))
+        panel.setPos(100,100)
+        self.editor.current_scene().addItem(panel)
+        panel.add_panel_overlay(str(self.red))
+        panel.set_layer_properties(0, mode="free", scale=.2)
+        original=json.loads(json.dumps(panel.panel_overlays[0]))
+        self.assertEqual(app.panel_layer_settings(original)["motion"],"none")
+        dialog=app.PanelLayerSettingsDialog(self.editor, original)
+        self.assertTrue(dialog.motion_box.isHidden())
+        self.assertTrue(dialog.animation_box.isHidden())
+        dialog.motion_combo.setCurrentIndex(dialog.motion_combo.findData("bob"))
+        self.assertFalse(dialog.motion_box.isHidden())
+        dialog.motion_strength_spin.setValue(10)
+        dialog.motion_period_spin.setValue(1)
+        dialog.accept()
+        panel.set_layer_properties(0, **dialog.values())
+        self.assertNotIn("motion",original)
+        self.editor.record_history()
+        before=json.loads(json.dumps(self.editor.project_data()))
+        for t, upper, lower in ((0,False,False),(250,True,False),
+                                (500,False,False),(750,False,True),(1000,False,False)):
+            self.assertEqual(self.editor.set_animation_time(t),1)
+            self.assertEqual(self.pixel(200,165).green()<50,upper)
+            self.assertEqual(self.pixel(200,235).green()<50,lower)
+        self.assertEqual(self.editor.project_data(),before)
+        output=self.root/"bob.zip"
+        self.assertEqual(self.editor.export_animation_file(output,"zip",1000,4,100),4)
+        with zipfile.ZipFile(output) as archive:
+            with Image.open(io.BytesIO(archive.read("frame_00001.png"))) as im:
+                self.assertLess(im.convert("RGB").getpixel((200,165))[1],50)
+            with Image.open(io.BytesIO(archive.read("frame_00003.png"))) as im:
+                self.assertLess(im.convert("RGB").getpixel((200,235))[1],50)
+        self.assertFalse(panel._layer_preview)
+        self.assertEqual(self.pixel(200,165).getRgb(),(255,255,255,255))
+        self.assertEqual(self.editor.project_data(),before)
+        target=self.root/"bob.mpe.json"
+        self.assertTrue(self.editor._save_project_to(target))
+        data=json.loads(target.read_text(encoding="utf-8"))
+        self.editor.load_project_data(data,project_path=str(target))
+        restored=next(i for i in self.editor.current_scene().items() if isinstance(i,app.PanelItem))
+        self.assertEqual(app.panel_layer_settings(restored.panel_overlays[0])["motion"],"bob")
+        self.assertEqual(self.editor.set_animation_time(250),1)
+        self.assertLess(self.pixel(200,165).green(),50)
+
     def test_output_uses_same_timed_layer_compositor(self):
         panel=self.panel()
         panel.add_panel_overlay(str(self.source))
