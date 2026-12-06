@@ -4203,6 +4203,111 @@ class PanelDetailPreview(QWidget):
         event.accept()
 
 
+def is_animated_layer_source(path):
+    """Inspect metadata only; do not decode all frames to enable controls."""
+    try:
+        path = resolve_effect_path(path)
+        if path.suffix.lower() == ".mpeanim":
+            return True
+        if path.suffix.lower() in ANIMATION_EXTS:
+            with Image.open(path) as image:
+                return bool(getattr(image, "is_animated", False))
+    except Exception:
+        pass
+    return False
+
+
+class PanelLayerSettingsDialog(QDialog):
+    """Edit only the selected layer; Cancel leaves its dictionary untouched."""
+    def __init__(self, parent, layer):
+        super().__init__(parent)
+        self.setWindowTitle("レイヤー設定")
+        self.setMinimumWidth(370)
+        settings = panel_layer_settings(layer)
+        root = QVBoxLayout(self)
+        form = QFormLayout()
+        self.name_edit = QLineEdit(settings["name"])
+        self.role_combo = QComboBox()
+        for title, role in (("背景","background"), ("キャラクター","character"),
+                            ("前景","foreground"), ("エフェクト","effect")):
+            self.role_combo.addItem(title, role)
+        self.role_combo.setCurrentIndex(max(0, self.role_combo.findData(settings["role"])))
+        self.visible_check = QCheckBox("表示")
+        self.visible_check.setChecked(settings["visible"])
+        self.sampling_combo = QComboBox()
+        self.sampling_combo.addItem("滑らか","smooth")
+        self.sampling_combo.addItem("ドット絵（最近傍）","nearest")
+        self.sampling_combo.setCurrentIndex(self.sampling_combo.findData(settings["sampling"]))
+        form.addRow("名前", self.name_edit)
+        form.addRow("役割", self.role_combo)
+        form.addRow(self.visible_check)
+        form.addRow("補間", self.sampling_combo)
+        root.addLayout(form)
+        self.timing_box = QGroupBox("表示期間（ページ時刻）")
+        timing = QFormLayout(self.timing_box)
+        self.start_spin = QDoubleSpinBox()
+        self.start_spin.setRange(0,600)
+        self.start_spin.setDecimals(3)
+        self.start_spin.setSuffix(" 秒")
+        self.start_spin.setValue(settings["start_ms"]/1000)
+        self.end_check = QCheckBox("終了時刻を指定")
+        self.end_check.setChecked(settings["end_ms"] is not None)
+        self.end_spin = QDoubleSpinBox()
+        self.end_spin.setRange(0,600)
+        self.end_spin.setDecimals(3)
+        self.end_spin.setSuffix(" 秒")
+        self.end_spin.setValue((settings["end_ms"] if settings["end_ms"] is not None else 1000)/1000)
+        self.end_spin.setEnabled(self.end_check.isChecked())
+        self.end_check.toggled.connect(self.end_spin.setEnabled)
+        timing.addRow("開始", self.start_spin)
+        timing.addRow(self.end_check)
+        timing.addRow("終了（この時刻を含まない）", self.end_spin)
+        root.addWidget(self.timing_box)
+        self.animation_box = QGroupBox("アニメーション素材")
+        animation = QFormLayout(self.animation_box)
+        self.speed_spin = QDoubleSpinBox()
+        self.speed_spin.setRange(.01,100)
+        self.speed_spin.setDecimals(2)
+        self.speed_spin.setSingleStep(.1)
+        self.speed_spin.setSuffix(" ×")
+        self.speed_spin.setValue(settings["speed"])
+        self.offset_spin = QDoubleSpinBox()
+        self.offset_spin.setRange(0,180000)
+        self.offset_spin.setDecimals(3)
+        self.offset_spin.setSuffix(" 秒")
+        self.offset_spin.setValue(settings["source_offset_ms"]/1000)
+        self.loop_check = QCheckBox("ループ（OFFで最終フレーム保持）")
+        self.loop_check.setChecked(settings["loop"])
+        animation.addRow("再生速度", self.speed_spin)
+        animation.addRow("素材開始位置", self.offset_spin)
+        animation.addRow(self.loop_check)
+        root.addWidget(self.animation_box)
+        self.animated = is_animated_layer_source(layer.get("path",""))
+        self.animation_box.setVisible(self.animated)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+    def values(self):
+        start = round(self.start_spin.value()*1000)
+        end = round(self.end_spin.value()*1000) if self.end_check.isChecked() else None
+        result = {"name": self.name_edit.text(), "role": self.role_combo.currentData(),
+                  "visible": self.visible_check.isChecked(), "sampling": self.sampling_combo.currentData(),
+                  "start_ms": start, "end_ms": end}
+        if self.animated:
+            result.update(speed=self.speed_spin.value(), source_offset_ms=round(self.offset_spin.value()*1000),
+                          loop=self.loop_check.isChecked())
+        return result
+
+    def accept(self):
+        values = self.values()
+        if values["end_ms"] is not None and values["end_ms"] <= values["start_ms"]:
+            QMessageBox.warning(self, "表示期間", "終了時刻は開始より後にしてください。")
+            return
+        super().accept()
+
+
 class PanelDetailDialog(QDialog):
     """Edit the contents of one panel without fighting the page-level canvas."""
     def __init__(self, editor, panel):
@@ -4326,13 +4431,26 @@ class PanelDetailDialog(QDialog):
         effect_apply.clicked.connect(self.apply_effect_asset)
         effect_lay.addWidget(effect_apply)
 
-        effect_lay.addWidget(QLabel("適用中の素材エフェクト"))
+        effect_lay.addWidget(QLabel("コマ内レイヤー（下から上の順）"))
         self.applied_overlay_list = QListWidget()
         self.applied_overlay_list.itemDoubleClicked.connect(lambda _item: self.edit_applied_overlay())
-        effect_lay.addWidget(self.applied_overlay_list)
+        effect_lay.addWidget(self.applied_overlay_list, 1)
+        layer_row = QHBoxLayout()
+        self.layer_add_btn = QPushButton("画像追加…")
+        self.layer_add_btn.clicked.connect(self.add_layer_file)
+        self.layer_up_btn = QPushButton("↑")
+        self.layer_up_btn.clicked.connect(lambda: self.move_selected_layer(-1))
+        self.layer_down_btn = QPushButton("↓")
+        self.layer_down_btn.clicked.connect(lambda: self.move_selected_layer(1))
+        self.layer_settings_btn = QPushButton("設定…")
+        self.layer_settings_btn.clicked.connect(self.edit_selected_layer_settings)
+        for btn in (self.layer_add_btn,self.layer_up_btn,self.layer_down_btn,self.layer_settings_btn):
+            layer_row.addWidget(btn)
+        effect_lay.addLayout(layer_row)
+        self.applied_overlay_list.currentRowChanged.connect(self.update_layer_buttons)
 
         applied_btns = QHBoxLayout()
-        edit_overlay = QPushButton("調整…")
+        edit_overlay = QPushButton("位置・変形…")
         edit_overlay.clicked.connect(self.edit_applied_overlay)
         remove_overlay = QPushButton("選択解除")
         remove_overlay.clicked.connect(self.remove_applied_overlay)
@@ -4344,7 +4462,7 @@ class PanelDetailDialog(QDialog):
         clear_overlay.clicked.connect(self.clear_effect_assets)
         effect_lay.addWidget(clear_overlay)
         self.effect_category.currentIndexChanged.connect(self.populate_effect_assets)
-        self.detail_tabs.addTab(effect_tab, "エフェクト")
+        self.detail_tabs.addTab(effect_tab, "レイヤー / Effect")
 
         # コマ内文字は一旦廃止。旧データは互換性のため内部保持のみ。
 
@@ -4571,13 +4689,64 @@ class PanelDetailDialog(QDialog):
             self._commit_local_effect_history()
 
     def refresh_applied_overlays(self):
-        self.applied_overlay_list.clear()
-        for idx, overlay in enumerate(self.working_panel.panel_overlays):
-            path = resolve_effect_path(overlay.get("path", ""))
-            mode = "全面" if overlay.get("mode", "fit") == "fit" else "自由"
-            self.applied_overlay_list.addItem(
-                f"{idx+1}. [{mode}] {path.name or overlay.get('path','')}"
-            )
+        row = self.applied_overlay_list.currentRow()
+        self.applied_overlay_list.blockSignals(True)
+        try:
+            self.applied_overlay_list.clear()
+            for idx, overlay in enumerate(self.working_panel.panel_overlays):
+                path = resolve_effect_path(overlay.get("path", ""))
+                settings = panel_layer_settings(overlay)
+                mode = "全面" if settings["mode"] == "fit" else "自由"
+                name = settings["name"] or path.name or overlay.get("path","")
+                state = "" if settings["visible"] else "[非表示] "
+                self.applied_overlay_list.addItem(f"{idx+1}. {state}[{mode}] {name}")
+            self.applied_overlay_list.setCurrentRow(min(max(0,row),self.applied_overlay_list.count()-1))
+        finally:
+            self.applied_overlay_list.blockSignals(False)
+        self.update_layer_buttons()
+
+    def update_layer_buttons(self, *_args):
+        row = self.applied_overlay_list.currentRow()
+        count = len(self.working_panel.panel_overlays)
+        self.layer_up_btn.setEnabled(0 < row < count)
+        self.layer_down_btn.setEnabled(0 <= row < count-1)
+        self.layer_settings_btn.setEnabled(0 <= row < count)
+
+    def _layer_edit_finished(self, row):
+        self.refresh_applied_overlays()
+        self.applied_overlay_list.setCurrentRow(row)
+        self.preview.update()
+        self.update_status()
+        self._commit_local_effect_history()
+
+    def add_layer_file(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "コマ内レイヤーを追加", "",
+            "画像 (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.apng *.mpeanim)")
+        changed = False
+        for path in paths:
+            if load_image_pixmap(path).isNull():
+                continue
+            changed = self.working_panel.add_panel_overlay(path) or changed
+        if changed:
+            self._layer_edit_finished(len(self.working_panel.panel_overlays)-1)
+
+    def move_selected_layer(self, delta):
+        row = self.applied_overlay_list.currentRow()
+        destination = row + delta
+        if not 0 <= row < len(self.working_panel.panel_overlays) or not 0 <= destination < len(self.working_panel.panel_overlays):
+            return
+        self.working_panel.move_layer(row,destination)
+        self._layer_edit_finished(destination)
+
+    def edit_selected_layer_settings(self):
+        row = self.applied_overlay_list.currentRow()
+        if not 0 <= row < len(self.working_panel.panel_overlays):
+            return
+        dialog = PanelLayerSettingsDialog(self,self.working_panel.panel_overlays[row])
+        if dialog.exec() == QDialog.Accepted:
+            self.working_panel.set_layer_properties(row, **dialog.values())
+            self._layer_edit_finished(row)
 
     def edit_applied_overlay(self):
         row = self.applied_overlay_list.currentRow()
@@ -4725,12 +4894,15 @@ class PanelDetailDialog(QDialog):
         )
 
     def accept(self):
+        self.editor.stop_animation()
         src = self.source_panel
         work = self.working_panel
         effect_before = self.editor._capture_effect_state([src])
         src.image_path = work.image_path
         src._animation_pixmap = None
         src._animation_frame_key = None
+        src._layer_preview_time = None
+        src._layer_preview = {}
         src.original_image_pixmap = QPixmap(work.original_image_pixmap)
         src.image_pixmap = QPixmap(work.image_pixmap)
         src.image_effects = json.loads(json.dumps(work.image_effects))
@@ -9251,6 +9423,7 @@ class MangaEditor(QMainWindow):
         return result
 
     def _apply_effect_state(self, snapshot):
+        self.stop_animation()
         item_map = self._effect_item_map()
         applied = 0
 
