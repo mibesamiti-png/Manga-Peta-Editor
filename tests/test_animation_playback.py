@@ -121,9 +121,18 @@ class AnimationPlaybackTests(unittest.TestCase):
         self.assertFalse(self.editor.animation_timer.isActive())
         self.editor.animation_action.trigger()
         self.assertTrue(self.editor.animation_timer.isActive())
-        # Control the shared monotonic origin; use a real Qt timer event.
-        self.editor._animation_started = app.time.monotonic() - 0.15
-        QTest.qWait(65)
+        # Wait for a real Qt timeout, not a guessed wall-clock delay.
+        # Freeze the source time so a slow runner cannot wrap into frame zero.
+        ticks = []
+        self.editor.animation_timer.timeout.connect(lambda: ticks.append(True))
+        self.editor._animation_started = 100.0
+        with patch.object(app.time, "monotonic", return_value=100.25):
+            for _ in range(50):
+                QTest.qWait(20)
+                if ticks:
+                    break
+        self.assertTrue(ticks, "active Qt timer did not emit within 1 second")
+        self.assertEqual(self.editor._animation_position_ms, 250)
         self.assert_blue(item.pixmap())
         self.editor.add_page()
         self.assertFalse(self.editor.animation_timer.isActive())
