@@ -4579,9 +4579,20 @@ class PanelDetailDialog(QDialog):
 
         root = QHBoxLayout(self)
         self.preview = PanelDetailPreview(self)
-        root.addWidget(self.preview, 1)
+        preview_column = QVBoxLayout()
+        preview_column.addWidget(self.preview, 1)
+        self.detail_play_button = QPushButton("動きを確認")
+        self.detail_play_button.setAutoDefault(False)
+        self.detail_play_button.clicked.connect(self.toggle_detail_preview)
+        preview_column.addWidget(self.detail_play_button)
+        root.addLayout(preview_column, 1)
+        self.detail_preview_timer = QTimer(self)
+        self.detail_preview_timer.setInterval(33)
+        self.detail_preview_timer.timeout.connect(self._detail_preview_tick)
+        self._detail_preview_started = None
 
         side = QWidget()
+        self.detail_edit_side = side
         side.setMinimumWidth(375)
         lay = QVBoxLayout(side)
 
@@ -5135,7 +5146,57 @@ class PanelDetailDialog(QDialog):
             f"画像補正: {len(p.image_effects)} / 素材エフェクト: {len(p.panel_overlays)}"
         )
 
+    def toggle_detail_preview(self):
+        if self._detail_preview_started is not None:
+            self.stop_detail_preview()
+            return
+        # The page clock is not used while this modal working copy is sampled.
+        self.editor.stop_animation()
+        self._detail_preview_started = time.monotonic()
+        if not self.editor._sample_animation_items([self.working_panel], 0):
+            self.stop_detail_preview()
+            self.status.setText("このコマに再生できる動きがありません")
+            return
+        self.detail_edit_side.setEnabled(False)
+        self.preview.setEnabled(False)
+        self.detail_play_button.setText("停止して編集")
+        self.preview.update()
+        self.detail_preview_timer.start()
+
+    def _detail_preview_tick(self):
+        if self._detail_preview_started is None:
+            return
+        elapsed = max(0, int((time.monotonic()-self._detail_preview_started)*1000))
+        self.editor._sample_animation_items(
+            [self.working_panel], elapsed % self.editor._animation_duration_ms)
+        self.preview.update()
+
+    def stop_detail_preview(self):
+        if self._detail_preview_started is None:
+            return
+        self.detail_preview_timer.stop()
+        self._detail_preview_started = None
+        work = self.working_panel
+        work._layer_preview_time = None
+        work._layer_preview = {}
+        work._animation_pixmap = None
+        work._animation_frame_key = None
+        work._animation_overlay_frames = {}
+        work._animation_overlay_keys = ()
+        work.rebuild_image_effects()
+        self.editor.stop_animation()
+        self.detail_edit_side.setEnabled(True)
+        self.preview.setEnabled(True)
+        self.detail_play_button.setText("動きを確認")
+        self.preview.update()
+        self.update_status()
+
+    def done(self, result):
+        self.stop_detail_preview()
+        super().done(result)
+
     def accept(self):
+        self.stop_detail_preview()
         self.editor.stop_animation()
         src = self.source_panel
         work = self.working_panel
@@ -5339,10 +5400,12 @@ class MangaEditor(QMainWindow):
     def set_animation_time(self, time_ms):
         """Render the current page at a deterministic playback time, without history."""
         scene = self.current_scene()
+        return self._sample_animation_items(scene.items(), time_ms) if scene is not None else 0
+
+    def _sample_animation_items(self, items, time_ms):
+        """Shared frame sampler for page and isolated panel-detail working copy."""
         animated = 0
-        if scene is None:
-            return animated
-        for item in scene.items():
+        for item in items:
             if not item.isVisible() or not isinstance(item, (ImageItem, PanelItem)):
                 continue
             is_image = isinstance(item, ImageItem)
