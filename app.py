@@ -452,6 +452,108 @@ def natural_frame_order(paths):
     return sorted(paths, key=key)
 
 
+class FrameOrderDialog(QDialog):
+    """Edit import order and per-frame holds without modifying source images."""
+    def __init__(self, parent, paths, durations, grid=None):
+        super().__init__(parent)
+        self.setWindowTitle("フレーム順序・表示時間")
+        self.resize(440, 380)
+        self.paths = list(paths)
+        self.grid = grid
+        self.frames = list(enumerate(durations))
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("再生順を選択し、表示時間をミリ秒単位で設定します。"))
+        self.frame_list = QListWidget()
+        layout.addWidget(self.frame_list)
+        moves = QHBoxLayout()
+        self.up_button = QPushButton("上へ")
+        self.down_button = QPushButton("下へ")
+        moves.addWidget(self.up_button)
+        moves.addWidget(self.down_button)
+        layout.addLayout(moves)
+        form = QFormLayout()
+        self.hold_spin = QSpinBox()
+        self.hold_spin.setRange(1, 600_000)
+        self.hold_spin.setSuffix(" ms")
+        form.addRow("表示時間", self.hold_spin)
+        self.cell_spin = QSpinBox()
+        if grid is not None:
+            self.cell_spin.setRange(1, grid[0] * grid[1])
+            form.addRow("シートセル（左上から行順）", self.cell_spin)
+        layout.addLayout(form)
+        self.total_label = QLabel()
+        layout.addWidget(self.total_label)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+        self.frame_list.currentRowChanged.connect(self._select_row)
+        self.up_button.clicked.connect(lambda: self._move(-1))
+        self.down_button.clicked.connect(lambda: self._move(1))
+        self.hold_spin.valueChanged.connect(self._edit_row)
+        self.cell_spin.valueChanged.connect(self._edit_row)
+        self._refresh(0)
+
+    def _label(self, index):
+        source, duration = self.frames[index]
+        if self.grid is None:
+            name = Path(self.paths[source]).name
+        else:
+            _, cols = self.grid
+            name = f"セル {source+1}（{source//cols+1}行・{source%cols+1}列）"
+        return f"{index+1:03d}  {name}  /  {duration} ms"
+
+    def _total(self):
+        self.total_label.setText(f"合計: {sum(d for _, d in self.frames)} ms")
+
+    def _refresh(self, row):
+        self.frame_list.blockSignals(True)
+        self.frame_list.clear()
+        self.frame_list.addItems([self._label(i) for i in range(len(self.frames))])
+        self.frame_list.setCurrentRow(row)
+        self.frame_list.blockSignals(False)
+        self._select_row(row)
+        self._total()
+
+    def _select_row(self, row):
+        valid = 0 <= row < len(self.frames)
+        self.hold_spin.setEnabled(valid)
+        self.cell_spin.setEnabled(valid and self.grid is not None)
+        self.up_button.setEnabled(valid and row > 0)
+        self.down_button.setEnabled(valid and row+1 < len(self.frames))
+        if valid:
+            source, duration = self.frames[row]
+            self.hold_spin.blockSignals(True)
+            self.hold_spin.setValue(duration)
+            self.hold_spin.blockSignals(False)
+            if self.grid is not None:
+                self.cell_spin.blockSignals(True)
+                self.cell_spin.setValue(source+1)
+                self.cell_spin.blockSignals(False)
+
+    def _edit_row(self, *_args):
+        row = self.frame_list.currentRow()
+        if 0 <= row < len(self.frames):
+            source = self.frames[row][0] if self.grid is None else self.cell_spin.value()-1
+            self.frames[row] = (source, self.hold_spin.value())
+            self.frame_list.item(row).setText(self._label(row))
+            self._total()
+
+    def _move(self, delta):
+        row = self.frame_list.currentRow()
+        target = row + delta
+        if 0 <= row < len(self.frames) and 0 <= target < len(self.frames):
+            self.frames[row], self.frames[target] = self.frames[target], self.frames[row]
+            self._refresh(target)
+
+    def package_arguments(self):
+        durations = [duration for _, duration in self.frames]
+        FrameTiming(durations)
+        if self.grid is None:
+            return [self.paths[source] for source, _ in self.frames], durations, None
+        return list(self.paths), durations, [source for source, _ in self.frames]
+
+
 def create_frame_package(target, paths, durations, grid=None, order=None):
     """Import PNG sequence or a regular grid sheet. Store each PNG byte blob once.
 
@@ -6341,7 +6443,13 @@ class MangaEditor(QMainWindow):
         effect_lay.addWidget(self.animated_preset_button)
         self.frame_source_import_button = QPushButton("連番PNG / シートを登録…")
         self.frame_source_import_button.clicked.connect(self.import_frame_source_dialog)
-        effect_lay.addWidget(self.frame_source_import_button)
+        import_row = QHBoxLayout()
+        import_row.addWidget(self.frame_source_import_button, 1)
+        self.frame_source_detail_button = QPushButton("詳細…")
+        self.frame_source_detail_button.setToolTip("連番PNG / シートの再生順と個別表示時間を設定して登録")
+        self.frame_source_detail_button.clicked.connect(lambda: self.import_frame_source_dialog(True))
+        import_row.addWidget(self.frame_source_detail_button)
+        effect_lay.addLayout(import_row)
 
         overlay_manage = QHBoxLayout()
         overlay_edit = QPushButton("適用済みを調整…")
@@ -6917,7 +7025,7 @@ class MangaEditor(QMainWindow):
                 })
         return sources
 
-    def import_frame_source_dialog(self):
+    def import_frame_source_dialog(self, detailed=False):
         kinds = ["連番PNG", "スプライトシート"]
         kind, ok = QInputDialog.getItem(self, "アニメーション素材登録", "素材形式", kinds, 0, False)
         if not ok:
@@ -6949,11 +7057,18 @@ class MangaEditor(QMainWindow):
         if not ok:
             return
         try:
+            durations = frame_durations_for_fps(count, fps)
+            order = None
+            if detailed:
+                editor = FrameOrderDialog(self, paths, durations, grid)
+                if editor.exec() != QDialog.Accepted:
+                    return
+                paths, durations, order = editor.package_arguments()
             folder = EFFECT_DIR / "Animation Sources"
             folder.mkdir(parents=True, exist_ok=True)
             stem = self._safe_filename_component(Path(paths[0]).stem, "animation")
             target = folder / f"{stem}_{uuid.uuid4().hex[:8]}.mpeanim"
-            create_frame_package(target, paths, frame_durations_for_fps(count, fps), grid=grid)
+            create_frame_package(target, paths, durations, grid=grid, order=order)
             self.refresh_effect_asset_browser()
             self.effect_category_combo.setCurrentText("Animation Sources")
             for row in range(self.effect_asset_list.count()):
