@@ -330,6 +330,74 @@ class PanelLayerTests(unittest.TestCase):
         restored=next(i for i in self.editor.current_scene().items() if isinstance(i,app.PanelItem))
         self.assertEqual(app.panel_layer_settings(restored.panel_overlays[0]),settings)
 
+    def test_intuitive_layer_controls_compact_dialog(self):
+        panel=self.panel()
+        detail=app.PanelDetailDialog(self.editor,panel)
+        try:
+            detail.detail_tabs.setCurrentIndex(2)
+            detail.resize(1024,680)
+            detail.show()
+            QApplication.processEvents()
+            self.assertEqual(detail.detail_tabs.tabText(3),"画像補正")
+            self.assertTrue(detail.layer_add_btn.isEnabled())
+            self.assertFalse(detail.layer_settings_btn.isEnabled())
+            self.assertFalse(detail.layer_remove_btn.isEnabled())
+            self.assertFalse(detail.layer_transform_btn.isEnabled())
+            self.assertFalse(detail.layer_clear_btn.isEnabled())
+            with patch.object(app.QFileDialog,"getOpenFileNames",
+                              return_value=([str(self.red),str(self.source)],"Images")):
+                detail.layer_add_btn.click()
+            detail.working_panel.set_layer_properties(0,motion="bob")
+            detail.refresh_applied_overlays()
+            QApplication.processEvents()
+            self.assertEqual(detail.applied_overlay_list.count(),2)
+            first=detail.applied_overlay_list.item(0)
+            second=detail.applied_overlay_list.item(1)
+            self.assertFalse(first.icon().isNull())
+            self.assertFalse(second.icon().isNull())
+            self.assertIn("上下揺れ",first.text())
+            self.assertIn("アニメ素材",second.text())
+            self.assertTrue(detail.layer_settings_btn.isEnabled())
+            self.assertTrue(detail.layer_remove_btn.isEnabled())
+            self.assertIn("動き",detail.layer_settings_btn.text())
+            self.assertIn("背面",detail.layer_up_btn.text())
+            self.assertIn("前面",detail.layer_down_btn.text())
+            self.assertFalse(detail.detail_play_button.icon().isNull())
+            for widget in (detail.applied_overlay_list, detail.layer_add_btn,
+                           detail.layer_settings_btn, detail.layer_transform_btn,
+                           detail.layer_up_btn, detail.layer_down_btn,
+                           detail.layer_remove_btn, detail.detail_play_button):
+                self.assertTrue(widget.isVisible(),widget.objectName())
+                self.assertTrue(detail.rect().contains(
+                    app.QRectF(widget.mapTo(detail,widget.rect().topLeft()).x(),
+                               widget.mapTo(detail,widget.rect().topLeft()).y(),
+                               widget.width(),widget.height()).toRect()),str(widget))
+            self.assertLess(detail.applied_overlay_list.mapTo(detail,detail.applied_overlay_list.rect().topLeft()).y(),
+                            detail.effect_asset_list.mapTo(detail,detail.effect_asset_list.rect().topLeft()).y())
+            output=os.environ.get("MPE_GUI_QA_OUTPUT")
+            if output:
+                path=Path(output)
+                path.mkdir(parents=True,exist_ok=True)
+                self.assertTrue(detail.grab().save(str(path/"alc_layer_controls_synthetic.png")))
+            settings=app.PanelLayerSettingsDialog(detail,detail.working_panel.panel_overlays[0])
+            try:
+                settings.show()
+                QApplication.processEvents()
+                self.assertTrue(settings.motion_box.isVisible())
+                self.assertFalse(settings.animation_box.isVisible())
+                settings.motion_combo.setCurrentIndex(settings.motion_combo.findData("none"))
+                self.assertFalse(settings.motion_box.isVisible())
+                settings.motion_combo.setCurrentIndex(settings.motion_combo.findData("bob"))
+                if output:
+                    QApplication.processEvents()
+                    self.assertTrue(settings.grab().save(str(path/"alc_motion_settings_synthetic.png")))
+            finally:
+                settings.reject()
+            self.assertEqual(panel.panel_overlays,[])
+        finally:
+            detail.reject()
+            detail.deleteLater()
+
     def test_static_settings_hide_source_playback_controls(self):
         panel=self.panel()
         panel.add_panel_overlay(str(self.red))
