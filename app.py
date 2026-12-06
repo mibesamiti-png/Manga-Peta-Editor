@@ -4717,9 +4717,11 @@ class PanelDetailDialog(QDialog):
         self.effect_asset_list.itemDoubleClicked.connect(lambda _item: self.apply_effect_asset())
         effect_lay.addWidget(self.effect_asset_list, 1)
 
-        effect_apply = QPushButton("選択した素材を追加")
-        effect_apply.clicked.connect(self.apply_effect_asset)
-        effect_lay.addWidget(effect_apply)
+        self.effect_asset_apply_btn = QPushButton("選択した素材を追加")
+        self.effect_asset_apply_btn.clicked.connect(self.apply_effect_asset)
+        self.effect_asset_apply_btn.setEnabled(False)
+        self.effect_asset_list.itemSelectionChanged.connect(self.update_effect_asset_apply)
+        effect_lay.addWidget(self.effect_asset_apply_btn)
 
         self.effect_category.currentIndexChanged.connect(self.populate_effect_assets)
         self.detail_tabs.addTab(effect_tab, "レイヤー・動き")
@@ -4934,12 +4936,16 @@ class PanelDetailDialog(QDialog):
             item.setToolTip(asset["relative"])
             item.setIcon(QIcon(load_image_pixmap(asset["path"])))
             self.effect_asset_list.addItem(item)
+        self.update_effect_asset_apply()
+
+    def update_effect_asset_apply(self):
+        self.effect_asset_apply_btn.setEnabled(bool(self.effect_asset_list.selectedItems()))
 
     def apply_effect_asset(self):
-        item = self.effect_asset_list.currentItem()
-        if not item:
+        selected = self.effect_asset_list.selectedItems()
+        if not selected:
             return
-        path = item.data(Qt.UserRole)
+        path = selected[0].data(Qt.UserRole)
         if self.working_panel.add_panel_overlay(path):
             self.refresh_applied_overlays()
             self.applied_overlay_list.setCurrentRow(
@@ -5164,10 +5170,9 @@ class PanelDetailDialog(QDialog):
         p = self.working_panel
         name = Path(p.image_path).name if p.image_path else "画像なし"
         self.status.setText(
-            f"画像: {name}\\n"
-            f"ズーム: {p.image_zoom:.2f}x / オフセット: "
-            f"({p.image_offset.x():.0f}, {p.image_offset.y():.0f})\\n"
-            f"画像補正: {len(p.image_effects)} / 素材エフェクト: {len(p.panel_overlays)}"
+            f"コマ画像: {name}　｜　レイヤー: {len(p.panel_overlays)}\n"
+            f"ズーム: {p.image_zoom:.2f}x / 位置: "
+            f"({p.image_offset.x():.0f}, {p.image_offset.y():.0f}) / 画像補正: {len(p.image_effects)}"
         )
 
     def toggle_detail_preview(self):
