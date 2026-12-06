@@ -1955,6 +1955,7 @@ PANEL_LAYER_DEFAULTS = {
     "offset_x": 0.0, "offset_y": 0.0, "rotation": 0.0,
     "speed": 1.0, "start_ms": 0, "end_ms": None,
     "source_offset_ms": 0, "loop": True, "sampling": "smooth",
+    "motion": "none", "motion_strength": 3.0, "motion_period_ms": 2000,
 }
 
 
@@ -1968,7 +1969,8 @@ def panel_layer_settings(layer):
     for key, low, high in (("opacity", 0, 1), ("scale", .01, 100),
                            ("offset_x", -1000000, 1000000), ("offset_y", -1000000, 1000000),
                            ("rotation", -36000, 36000), ("speed", .01, 100),
-                           ("start_ms", 0, 600000), ("source_offset_ms", 0, 180000000)):
+                           ("start_ms", 0, 600000), ("source_offset_ms", 0, 180000000),
+                           ("motion_strength", 0, 20), ("motion_period_ms", 100, 60000)):
         try:
             value = float(layer.get(key, result[key]))
             if math.isfinite(value):
@@ -1986,6 +1988,8 @@ def panel_layer_settings(layer):
             pass
     result["mode"] = "free" if layer.get("mode") == "free" else "fit"
     result["sampling"] = "nearest" if layer.get("sampling") == "nearest" else "smooth"
+    result["motion"] = "bob" if layer.get("motion") == "bob" else "none"
+    result["motion_period_ms"] = int(result["motion_period_ms"])
     return result
 
 
@@ -1996,6 +2000,14 @@ def panel_layer_local_time(settings, page_ms):
     if settings["end_ms"] is not None and page_ms >= settings["end_ms"]:
         return None
     return int((page_ms - settings["start_ms"]) * settings["speed"]) + settings["source_offset_ms"]
+
+
+def panel_layer_motion_y(settings, page_ms, height):
+    """Deterministic bob in panel units; independent of the source playback clock."""
+    if settings["motion"] != "bob" or page_ms < settings["start_ms"]:
+        return 0.0
+    phase = ((page_ms - settings["start_ms"]) % settings["motion_period_ms"]) / settings["motion_period_ms"]
+    return -height * settings["motion_strength"] / 100 * math.sin(2 * math.pi * phase)
 
 
 def panel_layer_frame_index(clip, settings, local_ms):
@@ -2378,6 +2390,7 @@ class PanelItem(QGraphicsRectItem):
             painter.setRenderHint(QPainter.SmoothPixmapTransform, settings["sampling"] != "nearest")
             painter.setOpacity(settings["opacity"])
             draw_rect = self._overlay_draw_rect(settings, pix, overlay_bounds)
+            draw_rect.translate(0, panel_layer_motion_y(settings, self._layer_preview_time or 0, overlay_bounds.height()))
             angle = settings["rotation"]
             painter.translate(draw_rect.center())
             painter.rotate(angle)
@@ -4445,7 +4458,30 @@ class PanelLayerSettingsDialog(QDialog):
         form.addRow("役割", self.role_combo)
         form.addRow(self.visible_check)
         form.addRow("補間", self.sampling_combo)
+        self.motion_combo = QComboBox()
+        self.motion_combo.addItem("なし", "none")
+        self.motion_combo.addItem("上下に揺れる", "bob")
+        self.motion_combo.setCurrentIndex(self.motion_combo.findData(settings["motion"]))
+        form.addRow("動き", self.motion_combo)
         root.addLayout(form)
+        self.motion_box = QGroupBox("動きの調整")
+        motion_form = QFormLayout(self.motion_box)
+        self.motion_strength_spin = QDoubleSpinBox()
+        self.motion_strength_spin.setRange(0, 20)
+        self.motion_strength_spin.setDecimals(1)
+        self.motion_strength_spin.setSuffix(" %")
+        self.motion_strength_spin.setValue(settings["motion_strength"])
+        self.motion_period_spin = QDoubleSpinBox()
+        self.motion_period_spin.setRange(.1, 60)
+        self.motion_period_spin.setDecimals(2)
+        self.motion_period_spin.setSuffix(" 秒")
+        self.motion_period_spin.setValue(settings["motion_period_ms"]/1000)
+        motion_form.addRow("強さ（コマ高さ比）", self.motion_strength_spin)
+        motion_form.addRow("周期", self.motion_period_spin)
+        root.addWidget(self.motion_box)
+        self.motion_combo.currentIndexChanged.connect(
+            lambda *_: self.motion_box.setVisible(self.motion_combo.currentData() != "none"))
+        self.motion_box.setVisible(settings["motion"] != "none")
         self.timing_box = QGroupBox("表示期間（ページ時刻）")
         timing = QFormLayout(self.timing_box)
         self.start_spin = QDoubleSpinBox()
@@ -4497,7 +4533,10 @@ class PanelLayerSettingsDialog(QDialog):
         end = round(self.end_spin.value()*1000) if self.end_check.isChecked() else None
         result = {"name": self.name_edit.text(), "role": self.role_combo.currentData(),
                   "visible": self.visible_check.isChecked(), "sampling": self.sampling_combo.currentData(),
-                  "start_ms": start, "end_ms": end}
+                  "start_ms": start, "end_ms": end,
+                  "motion": self.motion_combo.currentData(),
+                  "motion_strength": self.motion_strength_spin.value(),
+                  "motion_period_ms": round(self.motion_period_spin.value()*1000)}
         if self.animated:
             result.update(speed=self.speed_spin.value(), source_offset_ms=round(self.offset_spin.value()*1000),
                           loop=self.loop_check.isChecked())
@@ -5337,13 +5376,15 @@ class MangaEditor(QMainWindow):
                     settings = panel_layer_settings(effect)
                     if not settings["visible"]:
                         continue
-                    has_timed_layer |= bool(settings["start_ms"] or settings["end_ms"] is not None)
+                    has_timed_layer |= bool(settings["start_ms"] or settings["end_ms"] is not None or settings["motion"] != "none")
                     local_ms = panel_layer_local_time(settings, time_ms)
                     # Keep playback running even when a delayed layer is not
                     # visible yet. Do not decode its frames until needed.
                     if local_ms is None:
                         overlay_keys.append((id(effect), "outside"))
                         continue
+                    if settings["motion"] != "none":
+                        overlay_keys.append((id(effect), "motion", (int(time_ms)-settings["start_ms"]) % settings["motion_period_ms"]))
                 overlay_clip = self._animation_clip(overlay_path)
                 if overlay_clip is not None:
                     index = None if is_image else panel_layer_frame_index(overlay_clip, settings, local_ms)
