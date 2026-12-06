@@ -251,7 +251,9 @@ class PanelLayerTests(unittest.TestCase):
         self.assertEqual(layer,before)
 
     def test_layer_duplicate_split_preserve_attributes_and_independent_records(self):
-        panel=self.panel()
+        panel=app.PanelItem(QRectF(0,0,200,200), str(self.white))
+        panel.setPos(100,100)
+        self.editor.current_scene().addItem(panel)
         panel.add_panel_overlay(str(self.source))
         panel.set_layer_properties(0,name="actor",speed=2,source_offset_ms=100,
                                    start_ms=30,loop=False,sampling="nearest")
@@ -270,7 +272,8 @@ class PanelLayerTests(unittest.TestCase):
         self.editor.current_scene().clearSelection()
         panel.setSelected(True)
         self.editor.panel_split_gap_spin.setValue(0)
-        self.editor.split_selected_panel_n("vertical",count=2)
+        with patch.object(app.QMessageBox,"information",side_effect=AssertionError("unexpected split dialog")):
+            self.editor.split_selected_panel_n("vertical",count=2)
         children=[p for p in self.editor.current_scene().items()
                   if isinstance(p,app.PanelItem) and p is not duplicate]
         self.assertEqual(len(children),2)
