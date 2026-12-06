@@ -1839,6 +1839,14 @@ def reparent_caption(item, panel):
     return True
 
 
+def redistribute_owned_captions(panel, children=()):
+    # Never silently duplicate or discard a caption on panel split/delete.
+    # Use center containment for a unique child; otherwise keep it free.
+    for caption in panel.owned_captions():
+        center = caption.sceneBoundingRect().center()
+        matches = [p for p in children if p.panel_path().contains(p.mapFromScene(center))]
+        reparent_caption(caption, matches[0] if len(matches)==1 else None)
+
 PANEL_LAYER_DEFAULTS = {
     "name": "", "role": "effect", "visible": True,
     "opacity": 1.0, "mode": "fit", "scale": 1.0,
@@ -8291,14 +8299,6 @@ class MangaEditor(QMainWindow):
         if ok:
             self.change_caption_owner(caption, panels[labels.index(label)])
 
-    def _redistribute_owned_captions(self, panel, children=()):
-        # Never silently duplicate or discard a caption on panel split/delete.
-        # Use center containment for a unique child; otherwise keep it free.
-        for caption in panel.owned_captions():
-            center = caption.sceneBoundingRect().center()
-            matches = [p for p in children if p.panel_path().contains(p.mapFromScene(center))]
-            reparent_caption(caption, matches[0] if len(matches)==1 else None)
-
     def add_text(self):
         item = EditableTextItem("ダブルクリックで編集")
         if hasattr(self, "font_combo"):
@@ -8785,7 +8785,7 @@ class MangaEditor(QMainWindow):
             scene.addItem(child)
             children.append(child)
 
-        self._redistribute_owned_captions(panel, children)
+        redistribute_owned_captions(panel, children)
         scene.removeItem(panel)
         scene.clearSelection()
         for child in children:
@@ -9004,7 +9004,7 @@ class MangaEditor(QMainWindow):
             scene.addItem(child)
             children.append(child)
 
-        self._redistribute_owned_captions(panel, children)
+        redistribute_owned_captions(panel, children)
         scene.removeItem(panel)
         scene.clearSelection()
         for child in children:
@@ -9031,7 +9031,7 @@ class MangaEditor(QMainWindow):
         scene = self.current_scene()
         for item in list(scene.items()):
             if isinstance(item, PanelItem):
-                self._redistribute_owned_captions(item)
+                redistribute_owned_captions(item)
                 scene.removeItem(item)
 
     def apply_n_panel_template_from_ui(self):
@@ -9823,7 +9823,7 @@ class MangaEditor(QMainWindow):
         if not panels:
             return False
         for panel in panels:
-            self._redistribute_owned_captions(panel)
+            redistribute_owned_captions(panel)
             scene.removeItem(panel)
         self.record_history()
         self.statusBar().showMessage(f"X: {len(panels)}個のコマを削除しました", 2000)
@@ -9838,7 +9838,7 @@ class MangaEditor(QMainWindow):
             return
         for item in items:
             if isinstance(item, PanelItem):
-                self._redistribute_owned_captions(item)
+                redistribute_owned_captions(item)
         for item in items:
             if item.scene() is scene:
                 scene.removeItem(item)
