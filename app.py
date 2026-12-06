@@ -1,5 +1,6 @@
 import sys
 from bisect import bisect_right
+from collections import OrderedDict
 import json
 import io
 import zipfile
@@ -256,8 +257,8 @@ DEFAULT_CANVAS_H = 1697
 # Backward-compatible defaults; runtime uses editor.canvas_w / editor.canvas_h.
 CANVAS_W = DEFAULT_CANVAS_W
 CANVAS_H = DEFAULT_CANVAS_H
-IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".apng"}
-ANIMATION_EXTS = {".gif", ".png", ".apng", ".webp"}
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".apng", ".mpeanim"}
+ANIMATION_EXTS = {".gif", ".png", ".apng", ".webp", ".mpeanim"}
 ANIMATION_PIXEL_BUDGET = 16_000_000
 ANIMATION_FRAME_LIMIT = 300
 EXPORT_ANIMATION_FRAME_LIMIT = 3600
@@ -297,10 +298,16 @@ def composite_effect_overlay(base, overlay_path, settings, frame=None):
         else:
             if not path.is_file():
                 return base
-            with Image.open(path) as source:
-                if getattr(source, "is_animated", False) and source.info.get("default_image"):
-                    source.seek(1)
-                ov = source.convert("RGBA")
+            if path.suffix.lower() == ".mpeanim":
+                pix = load_image_pixmap(path)
+                if pix.isNull():
+                    return base
+                ov = pixmap_to_pil(pix)
+            else:
+                with Image.open(path) as source:
+                    if getattr(source, "is_animated", False) and source.info.get("default_image"):
+                        source.seek(1)
+                    ov = source.convert("RGBA")
     except Exception:
         return base
 
@@ -394,31 +401,254 @@ def pil_to_pixmap(pil):
 
 
 
-class AnimationClip:
-    """Bounded composited RGBA frames and original per-frame timing.
-
-    Pillow decodes GIF disposal, APNG blend/disposal and animated WebP into
-    full canvas frames. APNG's optional poster is not an animation frame.
-    Preview loops all clips against one shared page-relative clock.
-    """
-    def __init__(self, frames, durations):
-        self.frames = frames
+class FrameTiming:
+    """Frame order and hold times are independent of image storage."""
+    def __init__(self, durations):
+        if not durations or len(durations) > ANIMATION_FRAME_LIMIT:
+            raise ValueError("フレーム数が範囲外です")
         self.ends = []
         total = 0
         for duration in durations:
+            if type(duration) is not int or not 1 <= duration <= 600_000:
+                raise ValueError("フレーム表示時間が範囲外です")
             total += duration
             self.ends.append(total)
         self.duration_ms = total
-        self.pixel_count = sum(p.width() * p.height() for p in frames)
 
     def frame_index(self, time_ms):
         return bisect_right(self.ends, max(0, int(time_ms)) % self.duration_ms)
+
+
+def frame_durations_for_fps(count, fps):
+    if not 1 <= int(count) <= ANIMATION_FRAME_LIMIT or not 1 <= int(fps) <= 60:
+        raise ValueError("フレーム数またはFPSが範囲外です")
+    count, fps = int(count), int(fps)
+    return [((i+1)*1000 + fps//2)//fps - (i*1000 + fps//2)//fps
+            for i in range(count)]
+
+
+class AnimationClip(FrameTiming):
+    """Existing composited GIF/APNG/WebP frames and original timing."""
+    def __init__(self, frames, durations):
+        super().__init__(durations)
+        self.frames = frames
+        self.pixel_count = sum(p.width() * p.height() for p in frames)
+
+    def frame_at(self, index):
+        return self.frames[index]
+
+
+# Standard ZIP + JSON + original PNGs; no custom image/video codec.
+FRAME_PACKAGE_SCHEMA = "mpe-frame-source-v1"
+FRAME_PACKAGE_BYTE_LIMIT = 64 * 1024 * 1024
+FRAME_PACKAGE_MANIFEST_LIMIT = 256 * 1024
+
+
+def natural_frame_order(paths):
+    def key(path):
+        name = Path(path).name.casefold()
+        parts = re.split(r"(\d+)", name)
+        return tuple((1, int(p)) if p.isdigit() else (0, p) for p in parts), str(path)
+    return sorted(paths, key=key)
+
+
+def create_frame_package(target, paths, durations, grid=None, order=None):
+    """Import PNG sequence or a regular grid sheet. Store each PNG byte blob once.
+
+    Sequence order is explicit here; UI may use natural filename order.
+    grid=(rows, columns); order contains zero-based cell indices. Repeated
+    cells and repeated images are references, not duplicated PNG data.
+    """
+    target = Path(target)
+    paths = [Path(p) for p in paths]
+    timing = FrameTiming(list(durations))
+    count = len(timing.ends)
+    if grid is None and (len(paths) != count or order is not None):
+        raise ValueError("画像枚数と表示時間の数が一致しません")
+    if grid is not None:
+        rows, cols = grid
+        if (len(paths) != 1 or type(rows) is not int or type(cols) is not int
+                or not 1 <= rows <= 300 or not 1 <= cols <= 300):
+            raise ValueError("シートの行・列が不正です")
+        order = list(range(count)) if order is None else list(order)
+        if len(order) != count or any(type(i) is not int or not 0 <= i < rows*cols for i in order):
+            raise ValueError("シートの再生順が不正です")
+    if not target.parent.is_dir():
+        raise ValueError("素材保存先が存在しません")
+    if target.exists() or any(p.resolve() == target.resolve() for p in paths):
+        raise FileExistsError("既存ファイルには上書きしません")
+    # Bound input reads; one original PNG at a time, written immediately.
+    with tempfile.TemporaryDirectory(prefix=".mpe_source_", dir=str(target.parent)) as directory:
+        pending = Path(directory) / "source.mpeanim"
+        refs, sizes, unique = [], [], set()
+        total_bytes = 0
+        with zipfile.ZipFile(pending, "w", compression=zipfile.ZIP_STORED) as archive:
+            for path in paths:
+                with path.open("rb") as handle:
+                    payload = handle.read(FRAME_PACKAGE_BYTE_LIMIT + 1)
+                if not payload or len(payload) > FRAME_PACKAGE_BYTE_LIMIT:
+                    raise ValueError("PNG素材の容量上限を超えています")
+                with Image.open(io.BytesIO(payload)) as source:
+                    if source.format != "PNG" or getattr(source, "is_animated", False):
+                        raise ValueError("連番・シートには静止PNGを指定してください")
+                    width, height = source.size
+                    if width*height > ANIMATION_PIXEL_BUDGET:
+                        raise ValueError("PNG素材の画素数上限を超えています")
+                    source.verify()
+                entry = "png/" + hashlib.sha256(payload).hexdigest() + ".png"
+                if entry not in unique:
+                    total_bytes += len(payload)
+                    if total_bytes > FRAME_PACKAGE_BYTE_LIMIT:
+                        raise ValueError("PNG素材の合計容量上限を超えています")
+                    archive.writestr(entry, payload)
+                    unique.add(entry)
+                refs.append(entry)
+                sizes.append((width, height))
+            if grid is None:
+                if len(set(sizes)) != 1:
+                    raise ValueError("連番PNGの画像サイズを揃えてください")
+                width, height = sizes[0]
+                frames = [{"entry": entry, "duration_ms": delay}
+                          for entry, delay in zip(refs, durations)]
+                sheet_size = None
+            else:
+                sw, sh = sizes[0]
+                if sw % cols or sh % rows:
+                    raise ValueError("シート画像を行・列で均等に分割できません")
+                width, height = sw//cols, sh//rows
+                sheet_size = [sw, sh]
+                frames = []
+                for cell, delay in zip(order, durations):
+                    x, y = (cell % cols)*width, (cell // cols)*height
+                    frames.append({"entry": refs[0], "rect": [x,y,x+width,y+height],
+                                   "duration_ms": delay})
+            archive.writestr("manifest.json", json.dumps({
+                "schema": FRAME_PACKAGE_SCHEMA, "size": [width, height],
+                "sheet_size": sheet_size, "frames": frames,
+            }, ensure_ascii=False, separators=(",", ":")))
+        # Windows rename refuses an existing target. On other systems use
+        # exclusive create so even a destination appearing during import is safe.
+        with pending.open("rb") as source:
+            created = False
+            try:
+                with target.open("xb") as output:
+                    created = True
+                    shutil.copyfileobj(source, output)
+            except Exception:
+                if created:
+                    target.unlink(missing_ok=True)
+                raise
+    return target
+
+
+class PackageFrameSource(FrameTiming):
+    """Lazy bounded PNG decoder. Keep two distinct cropped frames per source.
+
+    A grid sheet is decoded once on first access. Reservations include its
+    pixels and the frame cache; no full sequence is decoded on construction.
+    The ZIP is read in place (never extracted).
+    """
+    def __init__(self, path, pixel_budget=ANIMATION_PIXEL_BUDGET):
+        self.path = Path(path)
+        with zipfile.ZipFile(self.path) as archive:
+            infos = archive.infolist()
+            if len(infos) > ANIMATION_FRAME_LIMIT + 1 or len({i.filename for i in infos}) != len(infos):
+                raise ValueError("素材パッケージのファイル構成が不正です")
+            if sum(i.file_size for i in infos) > FRAME_PACKAGE_BYTE_LIMIT + FRAME_PACKAGE_MANIFEST_LIMIT:
+                raise ValueError("素材パッケージが容量上限を超えています")
+            info = archive.getinfo("manifest.json")
+            if info.file_size > FRAME_PACKAGE_MANIFEST_LIMIT:
+                raise ValueError("素材情報が大きすぎます")
+            manifest = json.loads(archive.read(info))
+            entries = {i.filename: i.file_size for i in infos}
+        if manifest.get("schema") != FRAME_PACKAGE_SCHEMA:
+            raise ValueError("未対応の素材形式です")
+        self.width, self.height = self._size(manifest["size"])
+        self.sheet_size = self._size(manifest["sheet_size"]) if manifest.get("sheet_size") is not None else None
+        self.records = manifest["frames"]
+        if not isinstance(self.records, list):
+            raise ValueError("フレーム情報が不正です")
+        super().__init__([f["duration_ms"] for f in self.records])
+        for frame in self.records:
+            entry = frame["entry"]
+            if not re.fullmatch(r"png/[0-9a-f]{64}\.png", entry) or entry not in entries:
+                raise ValueError("PNG参照が不正です")
+            rect = frame.get("rect")
+            if self.sheet_size is None:
+                if rect is not None:
+                    raise ValueError("連番PNGの領域指定が不正です")
+            elif (not isinstance(rect, list) or len(rect) != 4 or
+                  any(type(v) is not int for v in rect) or
+                  not (0 <= rect[0] < rect[2] <= self.sheet_size[0] and
+                       0 <= rect[1] < rect[3] <= self.sheet_size[1]) or
+                  (rect[2]-rect[0], rect[3]-rect[1]) != (self.width, self.height)):
+                raise ValueError("シートの領域指定が不正です")
+        if self.sheet_size and len({f["entry"] for f in self.records}) != 1:
+            raise ValueError("シート素材は1枚に限定します")
+        self.cache = OrderedDict()
+        self.sheet = None
+        self.decode_count = 0
+        self.cache_hits = 0
+        self.cache_limit = min(2, len({self.frame_key(i) for i in range(len(self.records))}))
+        self.pixel_count = self.width*self.height*self.cache_limit
+        if self.sheet_size:
+            self.pixel_count += self.sheet_size[0]*self.sheet_size[1]
+        if self.pixel_count > pixel_budget:
+            raise ValueError("素材のフレームキャッシュ上限を超えています")
+
+    @staticmethod
+    def _size(value):
+        if (not isinstance(value, list) or len(value) != 2 or
+                any(type(v) is not int or v <= 0 for v in value)):
+            raise ValueError("素材サイズが不正です")
+        return tuple(value)
+
+    def frame_key(self, index):
+        frame = self.records[index]
+        return frame["entry"], tuple(frame.get("rect", ()))
+
+    def _read_png(self, entry, size):
+        with zipfile.ZipFile(self.path) as archive:
+            info = archive.getinfo(entry)
+            if info.file_size > FRAME_PACKAGE_BYTE_LIMIT:
+                raise ValueError("PNGの容量上限を超えています")
+            payload = archive.read(info)
+        if hashlib.sha256(payload).hexdigest() != Path(entry).stem:
+            raise ValueError("PNG素材の内容が一致しません")
+        with Image.open(io.BytesIO(payload)) as source:
+            if source.format != "PNG" or source.size != size or getattr(source, "is_animated", False):
+                raise ValueError("PNG素材の形式またはサイズが一致しません")
+            self.decode_count += 1
+            return source.convert("RGBA")
+
+    def frame_at(self, index):
+        entry, rect = key = self.frame_key(index)
+        if key in self.cache:
+            self.cache_hits += 1
+            self.cache.move_to_end(key)
+            return self.cache[key]
+        if rect:
+            if self.sheet is None:
+                self.sheet = self._read_png(entry, self.sheet_size)
+            image = self.sheet.crop(rect)
+        else:
+            image = self._read_png(entry, (self.width, self.height))
+        if len(self.cache) >= self.cache_limit:
+            self.cache.popitem(last=False)
+        pix = pil_to_pixmap(image)
+        self.cache[key] = pix
+        return pix
 
 
 def load_image_pixmap(path):
     """Keep ordinary Qt image behavior; decode animated first frames via Pillow."""
     if not path:
         return QPixmap()
+    if Path(path).suffix.lower() == ".mpeanim":
+        try:
+            return PackageFrameSource(path).frame_at(0)
+        except Exception:
+            return QPixmap()
     if Path(path).suffix.lower() in ANIMATION_EXTS:
         try:
             with Image.open(path) as image:
@@ -436,6 +666,8 @@ def decode_animation(path, pixel_budget=ANIMATION_PIXEL_BUDGET):
     """Return None for static sources, or a bounded clip; reject oversized clips."""
     if not path or Path(path).suffix.lower() not in ANIMATION_EXTS:
         return None
+    if Path(path).suffix.lower() == ".mpeanim":
+        return PackageFrameSource(path, pixel_budget)
     with Image.open(path) as image:
         if not getattr(image, "is_animated", False):
             return None
@@ -4136,7 +4368,7 @@ class PanelDetailDialog(QDialog):
 
     def choose_file(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "コマ画像を選択", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.apng)"
+            self, "コマ画像を選択", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.apng *.mpeanim)"
         )
         if path and self.working_panel.set_image(path):
             self.preview.update()
@@ -4561,7 +4793,7 @@ class MangaEditor(QMainWindow):
         self._animation_duration_ms = 10_000
         self._animation_preview_active = False
         self.animation_timer = QTimer(self)
-        self.animation_timer.setInterval(20)
+        self.animation_timer.setInterval(33)
         self.animation_timer.timeout.connect(self._animation_tick)
         self._load_user_settings()
         self._build_ui()
@@ -4596,6 +4828,17 @@ class MangaEditor(QMainWindow):
                 self._animation_errors.append(Path(key).name + ": " + str(exc))
         return self._animation_clips[key]
 
+    def _sample_animation_frame(self, clip, path, time_ms):
+        index = clip.frame_index(time_ms)
+        try:
+            return index, clip.frame_at(index)
+        except Exception as exc:
+            message = Path(path).name + ": " + str(exc)
+            if message not in self._animation_errors:
+                self._animation_errors.append(message)
+            self._animation_clips[path] = None
+            return index, None
+
     def set_animation_time(self, time_ms):
         """Render the current page at a deterministic playback time, without history."""
         scene = self.current_scene()
@@ -4611,9 +4854,11 @@ class MangaEditor(QMainWindow):
             base_frame = None
             base_key = None
             if clip is not None:
-                frame = clip.frame_index(time_ms)
-                base_key = (path, frame)
-                base_frame = clip.frames[frame]
+                frame, base_frame = self._sample_animation_frame(clip, path, time_ms)
+                if base_frame is not None:
+                    base_key = (path, frame)
+                else:
+                    clip = None
 
             overlays = (e for e in item.effects if e.get("type") == "overlay") if is_image else item.panel_overlays
             overlay_frames = {}
@@ -4625,9 +4870,10 @@ class MangaEditor(QMainWindow):
                 overlay_path = str(resolve_effect_path(ref))
                 overlay_clip = self._animation_clip(overlay_path)
                 if overlay_clip is not None:
-                    index = overlay_clip.frame_index(time_ms)
-                    overlay_frames[overlay_path] = overlay_clip.frames[index]
-                    overlay_keys.append((overlay_path, index))
+                    index, pix = self._sample_animation_frame(overlay_clip, overlay_path, time_ms)
+                    if pix is not None:
+                        overlay_frames[overlay_path] = pix
+                        overlay_keys.append((overlay_path, index))
             overlay_keys = tuple(overlay_keys)
             if clip is not None or overlay_frames:
                 # Count animated items, not assets (one item may use many).
@@ -5008,7 +5254,7 @@ class MangaEditor(QMainWindow):
             self.statusBar().showMessage(f"素材を{added}件登録しました", 2200)
 
     def register_material_files(self):
-        paths, _ = QFileDialog.getOpenFileNames(self, "素材画像を登録", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.apng)")
+        paths, _ = QFileDialog.getOpenFileNames(self, "素材画像を登録", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.apng *.mpeanim)")
         if paths:
             self.add_material_paths(paths)
 
@@ -5704,6 +5950,9 @@ class MangaEditor(QMainWindow):
         self.animated_preset_button = QPushButton("動く演出プリセット…")
         self.animated_preset_button.clicked.connect(self.create_animated_preset_dialog)
         effect_lay.addWidget(self.animated_preset_button)
+        self.frame_source_import_button = QPushButton("連番PNG / シートを登録…")
+        self.frame_source_import_button.clicked.connect(self.import_frame_source_dialog)
+        effect_lay.addWidget(self.frame_source_import_button)
 
         overlay_manage = QHBoxLayout()
         overlay_edit = QPushButton("適用済みを調整…")
@@ -6271,6 +6520,54 @@ class MangaEditor(QMainWindow):
                     "name": Path(path).name,
                 })
         return sources
+
+    def import_frame_source_dialog(self):
+        kinds = ["連番PNG", "スプライトシート"]
+        kind, ok = QInputDialog.getItem(self, "アニメーション素材登録", "素材形式", kinds, 0, False)
+        if not ok:
+            return
+        grid = None
+        if kind == kinds[0]:
+            paths, _ = QFileDialog.getOpenFileNames(self, "連番PNG（ファイル名順）", "", "PNG (*.png)")
+            if not paths:
+                return
+            paths = natural_frame_order(paths)
+            count = len(paths)
+        else:
+            path, _ = QFileDialog.getOpenFileName(self, "スプライトシート", "", "PNG (*.png)")
+            if not path:
+                return
+            paths = [path]
+            rows, ok = QInputDialog.getInt(self, "シート", "行数", 1, 1, 300)
+            if not ok:
+                return
+            cols, ok = QInputDialog.getInt(self, "シート", "列数", 4, 1, 300)
+            if not ok:
+                return
+            grid = (rows, cols)
+            limit = min(rows * cols, ANIMATION_FRAME_LIMIT)
+            count, ok = QInputDialog.getInt(self, "シート", "使用コマ数（左上から行順）", limit, 1, limit)
+            if not ok:
+                return
+        fps, ok = QInputDialog.getInt(self, "素材の更新頻度", "素材FPS（合成FPSとは独立）", 12, 1, 60)
+        if not ok:
+            return
+        try:
+            folder = EFFECT_DIR / "Animation Sources"
+            folder.mkdir(parents=True, exist_ok=True)
+            stem = self._safe_filename_component(Path(paths[0]).stem, "animation")
+            target = folder / f"{stem}_{uuid.uuid4().hex[:8]}.mpeanim"
+            create_frame_package(target, paths, frame_durations_for_fps(count, fps), grid=grid)
+            self.refresh_effect_asset_browser()
+            self.effect_category_combo.setCurrentText("Animation Sources")
+            for row in range(self.effect_asset_list.count()):
+                item = self.effect_asset_list.item(row)
+                if Path(item.data(Qt.UserRole)).resolve() == target.resolve():
+                    self.effect_asset_list.setCurrentRow(row)
+                    break
+            self.statusBar().showMessage("素材登録完了。Effect適用または画像追加から利用できます。", 5000)
+        except Exception as exc:
+            QMessageBox.warning(self, "アニメーション素材登録", str(exc))
 
     def create_animated_preset(self, kind):
         path = generate_animated_effect_preset(kind, EFFECT_DIR)
@@ -7553,7 +7850,7 @@ class MangaEditor(QMainWindow):
         self.statusBar().showMessage("やり直しました", 1500)
 
     def pick_image(self):
-        p, _ = QFileDialog.getOpenFileName(self, "画像を追加", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.apng)")
+        p, _ = QFileDialog.getOpenFileName(self, "画像を追加", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.apng *.mpeanim)")
         if p:
             self.add_image(p)
 
@@ -7648,7 +7945,7 @@ class MangaEditor(QMainWindow):
         if len(imgs) != 1:
             QMessageBox.information(self, "画像差し替え", "差し替える画像を1つ選択してください。")
             return
-        p, _ = QFileDialog.getOpenFileName(self, "画像を差し替え", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.apng)")
+        p, _ = QFileDialog.getOpenFileName(self, "画像を差し替え", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.apng *.mpeanim)")
         if p and imgs[0].replace_image(p):
             self.record_history()
             self.statusBar().showMessage("位置・倍率・回転・モザイク設定を維持して差し替えました", 3500)
@@ -7665,7 +7962,7 @@ class MangaEditor(QMainWindow):
     def assign_image_to_panel(self, panel):
         if not isinstance(panel, PanelItem):
             return
-        p, _ = QFileDialog.getOpenFileName(self, "コマに画像を入れる", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.apng)")
+        p, _ = QFileDialog.getOpenFileName(self, "コマに画像を入れる", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.apng *.mpeanim)")
         if p and panel.set_image(p):
             self.current_scene().clearSelection(); panel.setSelected(True)
             self.record_history()
@@ -10245,7 +10542,7 @@ class MangaEditor(QMainWindow):
         )
         return f"{title}_{page_number:03d}_{page_name}.png"
 
-    def export_animation_file(self, target, kind, duration_ms, fps=10, scale=50, progress=None):
+    def export_animation_file(self, target, kind, duration_ms, fps=30, scale=50, progress=None):
         """Export one page atomically; frame sampling never records edit history.
 
         GIF/APNG/WebP encode in memory with a hard pixel budget. ZIP and MP4
@@ -10378,7 +10675,7 @@ class MangaEditor(QMainWindow):
         duration.setSuffix(" 秒")
         fps = QSpinBox()
         fps.setRange(1, 60)
-        fps.setValue(10)
+        fps.setValue(30)
         scale = QSpinBox()
         scale.setRange(10, 100)
         scale.setValue(50)
