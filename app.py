@@ -1769,6 +1769,61 @@ class BubbleItem(QGraphicsPathItem):
         }
 
 
+PANEL_LAYER_DEFAULTS = {
+    "name": "", "role": "effect", "visible": True,
+    "opacity": 1.0, "mode": "fit", "scale": 1.0,
+    "offset_x": 0.0, "offset_y": 0.0, "rotation": 0.0,
+    "speed": 1.0, "start_ms": 0, "end_ms": None,
+    "source_offset_ms": 0, "loop": True, "sampling": "smooth",
+}
+
+
+def panel_layer_settings(layer):
+    """Read legacy overlay dictionaries with non-mutating, safe defaults."""
+    result = dict(PANEL_LAYER_DEFAULTS)
+    for key in ("name", "role"):
+        result[key] = str(layer.get(key, result[key]))[:256]
+    for key in ("visible", "loop"):
+        result[key] = bool(layer.get(key, result[key]))
+    for key, low, high in (("opacity", 0, 1), ("scale", .01, 100),
+                           ("offset_x", -1000000, 1000000), ("offset_y", -1000000, 1000000),
+                           ("rotation", -36000, 36000), ("speed", .01, 100),
+                           ("start_ms", 0, 600000), ("source_offset_ms", 0, 180000000)):
+        try:
+            value = float(layer.get(key, result[key]))
+            if math.isfinite(value):
+                result[key] = max(low, min(high, value))
+        except (TypeError, ValueError, OverflowError):
+            pass
+    for key in ("start_ms", "source_offset_ms"):
+        result[key] = int(result[key])
+    if layer.get("end_ms") is not None:
+        try:
+            value = float(layer["end_ms"])
+            if math.isfinite(value):
+                result["end_ms"] = max(result["start_ms"], min(600000, int(value)))
+        except (TypeError, ValueError, OverflowError):
+            pass
+    result["mode"] = "free" if layer.get("mode") == "free" else "fit"
+    result["sampling"] = "nearest" if layer.get("sampling") == "nearest" else "smooth"
+    return result
+
+
+def panel_layer_local_time(settings, page_ms):
+    """Return None outside [start,end); otherwise independent source time."""
+    if not settings["visible"] or page_ms < settings["start_ms"]:
+        return None
+    if settings["end_ms"] is not None and page_ms >= settings["end_ms"]:
+        return None
+    return int((page_ms - settings["start_ms"]) * settings["speed"]) + settings["source_offset_ms"]
+
+
+def panel_layer_frame_index(clip, settings, local_ms):
+    if not settings["loop"]:
+        local_ms = min(local_ms, clip.duration_ms - 1)
+    return clip.frame_index(local_ms)
+
+
 class PanelItem(QGraphicsRectItem):
     """Comic panel with clipped image, resizing and editable polygon vertices."""
     HANDLE = 20
@@ -1788,6 +1843,8 @@ class PanelItem(QGraphicsRectItem):
         self.image_effects = json.loads(json.dumps(image_effects or []))
         self.panel_texts = json.loads(json.dumps(panel_texts or []))
         self.panel_overlays = json.loads(json.dumps(panel_overlays or []))
+        self._layer_preview_time = None
+        self._layer_preview = {}
         self.effect_uid = uuid.uuid4().hex
         self.image_zoom = float(image_zoom or 1.0)
         off = image_offset or [0.0, 0.0]
@@ -2035,6 +2092,21 @@ class PanelItem(QGraphicsRectItem):
         self.update()
         return True
 
+    def set_layer_properties(self, index, **changes):
+        layer = self.panel_overlays[index]
+        if any(key not in PANEL_LAYER_DEFAULTS for key in changes):
+            raise ValueError("未対応のレイヤー属性です")
+        settings = panel_layer_settings({**layer, **changes})
+        for key in changes:
+            layer[key] = settings[key]
+        self.update()
+
+    def move_layer(self, index, destination):
+        if not 0 <= index < len(self.panel_overlays) or not 0 <= destination < len(self.panel_overlays):
+            raise IndexError("レイヤー順序が範囲外です")
+        self.panel_overlays.insert(destination, self.panel_overlays.pop(index))
+        self.update()
+
     def clear_panel_overlays(self):
         if not self.panel_overlays:
             return False
@@ -2082,17 +2154,23 @@ class PanelItem(QGraphicsRectItem):
             painter.drawPixmap(self._image_draw_rect(), self.image_pixmap, QRectF(self.image_pixmap.rect()))
         else:
             painter.fillPath(path, QColor(248, 248, 248))
-            painter.setPen(QColor(145,145,145))
-            painter.setFont(QFont("Yu Gothic UI",18))
-            painter.drawText(path.boundingRect(), Qt.AlignCenter, "画像をドロップ\nまたは右クリック→コマ詳細編集")
+            if not self.panel_overlays:
+                painter.setPen(QColor(145,145,145))
+                painter.setFont(QFont("Yu Gothic UI",18))
+                painter.drawText(path.boundingRect(), Qt.AlignCenter, "画像をドロップ\nまたは右クリック→コマ詳細編集")
 
         # Decorative effect assets are rendered in panel coordinates and are
         # clipped by the panel path. Anything outside a slanted/freeform panel
         # is therefore never visible.
         overlay_bounds = path.boundingRect()
         for overlay in self.panel_overlays:
+            settings = panel_layer_settings(overlay)
+            local_ms = panel_layer_local_time(settings, self._layer_preview_time or 0)
+            if local_ms is None:
+                continue
             overlay_path = resolve_effect_path(overlay.get("path", ""))
-            pix = self._animation_overlay_frames.get(str(overlay_path))
+            sample = self._layer_preview.get(id(overlay))
+            pix = sample[1] if sample is not None and sample[0] is overlay else None
             if pix is None:
                 if not overlay_path.is_file():
                     continue
@@ -2100,9 +2178,10 @@ class PanelItem(QGraphicsRectItem):
             if pix.isNull():
                 continue
             painter.save()
-            painter.setOpacity(max(0.0, min(1.0, float(overlay.get("opacity", 1.0)))))
-            draw_rect = self._overlay_draw_rect(overlay, pix, overlay_bounds)
-            angle = float(overlay.get("rotation", 0.0))
+            painter.setRenderHint(QPainter.SmoothPixmapTransform, settings["sampling"] != "nearest")
+            painter.setOpacity(settings["opacity"])
+            draw_rect = self._overlay_draw_rect(settings, pix, overlay_bounds)
+            angle = settings["rotation"]
             painter.translate(draw_rect.center())
             painter.rotate(angle)
             painter.drawPixmap(
@@ -4831,8 +4910,9 @@ class MangaEditor(QMainWindow):
                 self._animation_errors.append(Path(key).name + ": " + str(exc))
         return self._animation_clips[key]
 
-    def _sample_animation_frame(self, clip, path, time_ms):
-        index = clip.frame_index(time_ms)
+    def _sample_animation_frame(self, clip, path, time_ms, index=None):
+        if index is None:
+            index = clip.frame_index(time_ms)
         try:
             return index, clip.frame_at(index)
         except Exception as exc:
@@ -4866,19 +4946,48 @@ class MangaEditor(QMainWindow):
             overlays = (e for e in item.effects if e.get("type") == "overlay") if is_image else item.panel_overlays
             overlay_frames = {}
             overlay_keys = []
+            has_timed_layer = False
+            layer_preview = {}
+            if not is_image:
+                item._layer_preview_time = max(0, int(time_ms))
             for effect in overlays:
                 ref = effect.get("path", "")
                 if not ref:
                     continue
                 overlay_path = str(resolve_effect_path(ref))
+                if is_image:
+                    local_ms = time_ms
+                    settings = None
+                else:
+                    settings = panel_layer_settings(effect)
+                    if not settings["visible"]:
+                        continue
+                    has_timed_layer |= bool(settings["start_ms"] or settings["end_ms"] is not None)
+                    local_ms = panel_layer_local_time(settings, time_ms)
+                    # Keep playback running even when a delayed layer is not
+                    # visible yet. Do not decode its frames until needed.
+                    if local_ms is None:
+                        overlay_keys.append((id(effect), "outside"))
+                        continue
                 overlay_clip = self._animation_clip(overlay_path)
                 if overlay_clip is not None:
-                    index, pix = self._sample_animation_frame(overlay_clip, overlay_path, time_ms)
+                    index = None if is_image else panel_layer_frame_index(overlay_clip, settings, local_ms)
+                    index, pix = self._sample_animation_frame(overlay_clip, overlay_path, local_ms, index)
                     if pix is not None:
-                        overlay_frames[overlay_path] = pix
-                        overlay_keys.append((overlay_path, index))
+                        if is_image:
+                            overlay_frames[overlay_path] = pix
+                            overlay_keys.append((overlay_path, index))
+                        else:
+                            # Same source may be sampled at different times.
+                            # Keep only the current frame per layer, not per path.
+                            layer_preview[id(effect)] = (effect, pix)
+                            overlay_keys.append((id(effect), overlay_path, index))
+                elif not is_image:
+                    overlay_keys.append((id(effect), "static"))
+            if not is_image:
+                item._layer_preview = layer_preview
             overlay_keys = tuple(overlay_keys)
-            if clip is not None or overlay_frames:
+            if clip is not None or overlay_frames or layer_preview or has_timed_layer:
                 # Count animated items, not assets (one item may use many).
                 animated += 1
             base_changed = item._animation_frame_key != base_key
@@ -4986,7 +5095,11 @@ class MangaEditor(QMainWindow):
             for item in scene.items():
                 if not isinstance(item, (ImageItem, PanelItem)):
                     continue
-                if item._animation_pixmap is None and not item._animation_overlay_frames:
+                had_layer_preview = isinstance(item, PanelItem) and item._layer_preview_time is not None
+                if had_layer_preview:
+                    item._layer_preview_time = None
+                    item._layer_preview = {}
+                if item._animation_pixmap is None and not item._animation_overlay_frames and not had_layer_preview:
                     continue
                 item._animation_pixmap = None
                 item._animation_frame_key = None
