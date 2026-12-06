@@ -177,6 +177,69 @@ class FrameSourceTests(unittest.TestCase):
             self.assertGreater(clip.frame_at(0).toImage().pixelColor(10,10).red(), 230)
             self.assertEqual(clip.frame_at(1).toImage().pixelColor(10,10).blue(), 240)
 
+    def test_detailed_sequence_import_reorders_holds_and_cancel_is_clean(self):
+        def edit(dialog):
+            self.assertEqual(dialog.frame_list.count(), 2)
+            dialog.hold_spin.setValue(70)
+            dialog.down_button.click()
+            self.assertEqual(dialog.frame_list.currentRow(), 1)
+            self.assertEqual(dialog.hold_spin.value(), 70)
+            dialog.frame_list.setCurrentRow(0)
+            dialog.hold_spin.setValue(210)
+            dialog.buttons.button(app.QDialogButtonBox.Ok).click()
+            return dialog.result()
+
+        with patch.object(app, "APP_DIR", self.root), \
+             patch.object(app, "EFFECT_DIR", self.root / "Effect"), \
+             patch.object(app.QInputDialog, "getItem", return_value=("連番PNG", True)), \
+             patch.object(app.QFileDialog, "getOpenFileNames",
+                          return_value=([str(self.blue), str(self.red)], "PNG")), \
+             patch.object(app.QInputDialog, "getInt", return_value=(12, True)), \
+             patch.object(app.QMessageBox, "warning", side_effect=AssertionError("unexpected warning")):
+            with patch.object(app.FrameOrderDialog, "exec", lambda dialog: app.QDialog.Rejected):
+                self.editor.frame_source_detail_button.click()
+            self.assertFalse((self.root / "Effect" / "Animation Sources").exists())
+            with patch.object(app.FrameOrderDialog, "exec", edit):
+                self.editor.frame_source_detail_button.click()
+            selected = self.editor.effect_asset_list.currentItem()
+            self.assertIsNotNone(selected)
+            clip = app.decode_animation(selected.data(app.Qt.UserRole))
+            self.assertEqual(clip.ends, [210, 280])
+            self.assertEqual(clip.frame_at(0).toImage().pixelColor(10, 10).blue(), 240)
+            self.assertEqual(clip.frame_at(1).toImage().pixelColor(10, 10).alpha(), 128)
+            self.assertEqual(clip.frame_index(209), 0)
+            self.assertEqual(clip.frame_index(210), 1)
+
+    def test_detailed_sheet_import_selects_cells_and_keeps_original_png(self):
+        def edit(dialog):
+            dialog.cell_spin.setValue(2)
+            dialog.hold_spin.setValue(100)
+            dialog.frame_list.setCurrentRow(1)
+            dialog.cell_spin.setValue(1)
+            dialog.hold_spin.setValue(150)
+            dialog.buttons.button(app.QDialogButtonBox.Ok).click()
+            return dialog.result()
+
+        with patch.object(app, "APP_DIR", self.root), \
+             patch.object(app, "EFFECT_DIR", self.root / "Effect"), \
+             patch.object(app.QInputDialog, "getItem", return_value=("スプライトシート", True)), \
+             patch.object(app.QFileDialog, "getOpenFileName", return_value=(str(self.sheet), "PNG")), \
+             patch.object(app.QInputDialog, "getInt", side_effect=[(1, True), (2, True), (2, True), (12, True)]), \
+             patch.object(app.FrameOrderDialog, "exec", edit), \
+             patch.object(app.QMessageBox, "warning", side_effect=AssertionError("unexpected warning")):
+            self.editor.frame_source_detail_button.click()
+        selected = self.editor.effect_asset_list.currentItem()
+        self.assertIsNotNone(selected)
+        path = selected.data(app.Qt.UserRole)
+        clip = app.decode_animation(path)
+        self.assertEqual(clip.ends, [100, 250])
+        self.assertEqual(clip.frame_at(0).toImage().pixelColor(10, 10).blue(), 240)
+        self.assertEqual(clip.frame_at(1).toImage().pixelColor(10, 10).alpha(), 128)
+        self.assertEqual(clip.decode_count, 1)
+        with zipfile.ZipFile(path) as archive:
+            self.assertEqual(len(archive.namelist()), 2)
+            self.assertEqual(archive.read(clip.records[0]["entry"]), self.sheet.read_bytes())
+
     def test_multiple_sources_measure_reserved_pixels_and_update_cost(self):
         sequence, sprite = self.sequence(), self.sprite()
         for i in range(4):
