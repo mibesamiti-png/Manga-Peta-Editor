@@ -461,7 +461,8 @@ def create_frame_package(target, paths, durations, grid=None, order=None):
     """
     target = Path(target)
     paths = [Path(p) for p in paths]
-    timing = FrameTiming(list(durations))
+    durations = list(durations)
+    timing = FrameTiming(durations)
     count = len(timing.ends)
     if grid is None and (len(paths) != count or order is not None):
         raise ValueError("画像枚数と表示時間の数が一致しません")
@@ -550,6 +551,8 @@ class PackageFrameSource(FrameTiming):
     """
     def __init__(self, path, pixel_budget=ANIMATION_PIXEL_BUDGET):
         self.path = Path(path)
+        if self.path.stat().st_size > FRAME_PACKAGE_BYTE_LIMIT + FRAME_PACKAGE_MANIFEST_LIMIT + 1024 * 1024:
+            raise ValueError("素材パッケージが容量上限を超えています")
         with zipfile.ZipFile(self.path) as archive:
             infos = archive.infolist()
             if len(infos) > ANIMATION_FRAME_LIMIT + 1 or len({i.filename for i in infos}) != len(infos):
@@ -4836,7 +4839,7 @@ class MangaEditor(QMainWindow):
             message = Path(path).name + ": " + str(exc)
             if message not in self._animation_errors:
                 self._animation_errors.append(message)
-            self._animation_clips[path] = None
+            self._animation_clips[str(path)] = None
             return index, None
 
     def set_animation_time(self, time_ms):
