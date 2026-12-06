@@ -251,7 +251,7 @@ def split_polygon_chord(points, index_a, index_b, gap=0.0,
     return inset
 
 
-APP_VERSION = "1.8.4-debug"
+APP_VERSION = "1.9.0-debug"
 DEFAULT_CANVAS_W = 1200
 DEFAULT_CANVAS_H = 1697
 # Backward-compatible defaults; runtime uses editor.canvas_w / editor.canvas_h.
@@ -10126,7 +10126,13 @@ class MangaEditor(QMainWindow):
         return True
 
     def show_debug_checklist(self):
-        text = """Manga Peta Editor v1.8.4-debug 現役デバッグリスト
+        text = """Manga Peta Editor v1.9.0-debug 現役デバッグリスト
+
+【v1.9.0 実機受入: 動く漫画】
+□ コマ詳細のレイヤー追加→設定→動き確認→停止→確定が自然に行える
+□ 連番PNG / シート素材と静止画レイヤーを同じコマで独立再生できる
+□ 上下揺れを設定した素材と既存文字/吹き出しの表示・保存・再読込が正常
+□ 普段の静止画漫画編集に余分な手順が増えていない
 
 ※ 「0で合格済み・注釈なし」の過去項目は整理して削除しました。
 ※ ここには未確認、問題報告があったもの、今回追加したものだけを残しています。
